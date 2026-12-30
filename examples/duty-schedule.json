@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "starts_at_ms": 1798761600000,
+  "shift_secs": 28800,
+  "members": ["alice", "bob"],
+  "expected_revision": 0,
+  "request_id": "lab-roster-2027-01"
+}

@@ -1,0 +1,41 @@
+[package]
+name = "iota-site-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+config.workspace = true
+fs2.workspace = true
+iota-broker.workspace = true
+iota-device.workspace = true
+iota-mqtt.workspace = true
+iota-http.workspace = true
+iota-site-service.workspace = true
+iota-site.workspace = true
+iota-storage.workspace = true
+iota-flow-adapter.workspace = true
+iota-flow-graph.workspace = true
+iota-scheduler.workspace = true
+iota-protocol.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+iota-assistant.workspace = true
+iota-broker.workspace = true
+iota-mqtt.workspace = true
+iota-site-service.workspace = true
+iota-protocol.workspace = true
+serde_json.workspace = true

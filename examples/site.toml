@@ -1,0 +1,83 @@
+# IoTA 单站点进程配置。令牌和 Broker 密码只通过环境变量提供。
+[site]
+id = "lab"
+database_path = "site.sqlite"
+
+[http]
+# 多人使用时请参考 site-users.toml，为每人配置独立的 [[http.users]] 和令牌。
+bind = "127.0.0.1:8080"
+token_env = "IOTA_SITE_TOKEN"
+# 站点令牌绑定的服务端身份。共用令牌的操作会记在同一身份下。
+actor_id = "site-service"
+# 可读站点操作、审批、草稿丢弃和 Linux Agent 告警处理审计，包含处理说明。
+audit_read = true
+# 显式启用后可确认站内告警、追加处理记录和标记已处理。不会向 Agent 发送命令或回执。
+alert_handle = false
+# 设为 false 时直接进入 Linux Agent 页。告警处理与审计权限独立于草稿权限。
+draft_read = true
+draft_edit = false
+approve = false
+publish = false
+# Reviewed persisted flows remain paused unless this is explicitly enabled.
+run_published = false
+
+[broker]
+enabled = false
+id = 0
+listen = "127.0.0.1:1883"
+max_payload_size = 16384
+max_connections = 128
+max_segment_size = 1048576
+max_segment_count = 10
+# enabled = true 时可引用以下环境变量，避免把凭据写入文件。
+# username_env = "IOTA_BROKER_USERNAME"
+# password_env = "IOTA_BROKER_PASSWORD"
+# 外部 ACL Broker 才能使用以下策略文件，启用嵌入式 rumqttd 时禁止同时配置。
+# /run/iota 由 Agent 管理。凭据单独配置，仅授权相应服务账号读取。
+# external_acl_path = "/var/lib/iota/mosquitto.acl"
+# external_config_path = "/var/lib/iota/mosquitto.conf"
+# external_listener = "8883"
+# external_tls_cert_path = "/etc/iota/credentials/server.pem"
+# external_tls_key_path = "/etc/iota/credentials/server.key"
+# external_client_ca_path = "/etc/iota/credentials/client-ca.pem"
+# external_tls_crl_path = "/etc/iota/credentials/client-crl.pem"
+# external_require_client_certificate = true
+# external_use_identity_as_username = true
+# external_password_file = "/etc/iota/credentials/mosquitto.passwd"
+# external_process_enabled = false
+# external_executable = "mosquitto"
+# credential_audit_path = "/var/lib/iota/credential-audit.jsonl"
+# acl_site_username = "site-service"
+# [broker.acl_device_usernames]
+# fan-01 = "fan-01-user"
+
+[mqtt]
+enabled = false
+broker_url = "mqtt://127.0.0.1:1883"
+client_id = "iota-site"
+# username_env = "IOTA_MQTT_USERNAME"
+# password_env = "IOTA_MQTT_PASSWORD"
+# credential_refresh_interval_ms = 30000
+# mqtts:// 必须配置 CA，证书和私钥要成对配置。
+# tls_ca_path = "/etc/iota/credentials/ca.pem"
+# tls_client_cert_path = "/etc/iota/credentials/site-client.pem"
+# tls_client_key_path = "/etc/iota/credentials/site-client.key"
+# allowed_devices = ["sensor-01", "fan-01"]
+
+# Linux Agent 通过 Unix socket 上报只读设备帧、主机健康事件和队列快照。
+# 在工作台选择「Linux Agent」查看队列和历史告警。禁用时仍可查询已入库记录。
+# 使用站点 Bearer 令牌查询 /api/v1/sites/lab/linux-agent/alerts 和 /api/v1/sites/lab/linux-agent/queue。
+# 启用后必须配置至少一个与 agent_id 一致的只读绑定，且不会接收命令下行。
+[linux_agent]
+enabled = false
+agent_id = "host-01"
+socket_path = "/run/iota/linux-agent.sock"
+timeout_ms = 1000
+# 与 systemd 示例的 0660 一致。设为 0 只取消精确模式匹配。
+socket_mode = 0o660
+
+[[linux_agent.bindings]]
+agent_id = "host-01"
+site_id = "lab"
+device_id = "host-disk"
+points = ["disk_available_bytes"]

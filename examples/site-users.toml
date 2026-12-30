@@ -1,0 +1,47 @@
+# IoTA 多用户站点。每人单独生成随机令牌，配置中只引用环境变量名。
+# 修改角色、替换令牌或停用账号后重启站点。不要将旧身份或令牌重新分配给其他人。
+[site]
+id = "lab"
+database_path = "site-users.sqlite"
+
+[http]
+bind = "127.0.0.1:8080"
+run_published = false
+
+# 配置 users 后，旧版共享令牌和全局权限不再参与认证或授权。
+[[http.users]]
+actor_id = "alice"
+token_env = "IOTA_HTTP_ALICE_TOKEN"
+roles = ["operator"]
+
+[[http.users]]
+actor_id = "bob"
+token_env = "IOTA_HTTP_BOB_TOKEN"
+roles = ["operator", "auditor"]
+
+[[http.users]]
+actor_id = "chen"
+token_env = "IOTA_HTTP_CHEN_TOKEN"
+roles = ["auditor"]
+
+# 停用后无需提供对应的环境变量。可按需启用流程权限。
+[[http.users]]
+actor_id = "dana"
+token_env = "IOTA_HTTP_DANA_TOKEN"
+roles = ["editor", "approver"]
+enabled = false
+
+[[http.users]]
+actor_id = "eli"
+token_env = "IOTA_HTTP_ELI_TOKEN"
+roles = ["publisher"]
+enabled = false
+
+[broker]
+enabled = false
+
+[mqtt]
+enabled = false
+
+[linux_agent]
+enabled = false

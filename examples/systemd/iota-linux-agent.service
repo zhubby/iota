@@ -1,0 +1,26 @@
+[Unit]
+Description=IoTA Linux Agent
+After=local-fs.target
+Before=iota-site.service
+PartOf=iota-site.service
+
+[Service]
+Type=exec
+User=iota-agent
+Group=iota
+# Only the Agent owns and cleans up the socket directory.
+RuntimeDirectory=iota
+RuntimeDirectoryMode=0750
+StateDirectory=iota-linux-agent
+StateDirectoryMode=0700
+UMask=0007
+ExecStart=/usr/libexec/iota-linux-agent --socket-path /run/iota/linux-agent.sock --socket-mode 0660 --state-dir /var/lib/iota-linux-agent --site-id lab --device-id host-disk --disk-path / --interval-ms 5000 --ack-timeout-ms 5000 --low-bytes 1073741824 --recover-bytes 2147483648
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

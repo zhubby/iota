@@ -1,0 +1,37 @@
+[site]
+id = "lab"
+database_path = "/var/lib/iota/site.sqlite"
+
+[http]
+bind = "0.0.0.0:8080"
+manage_accounts = true
+run_published = false
+
+[[http.users]]
+actor_id = "admin"
+token_env = "IOTA_ADMIN_TOKEN"
+roles = ["admin"]
+
+[[http.users]]
+actor_id = "duty"
+token_env = "IOTA_DUTY_TOKEN"
+roles = ["auditor", "operator"]
+
+[broker]
+enabled = false
+[mqtt]
+enabled = false
+
+# 仅在只读 Agent 的私有 Unix socket 已就绪后启用。
+[linux_agent]
+enabled = false
+agent_id = "q8b"
+socket_path = "/run/iota/q8b.sock"
+socket_mode = 0o600
+timeout_ms = 5000
+
+[[linux_agent.bindings]]
+agent_id = "q8b"
+site_id = "lab"
+device_id = "q8b-disk"
+points = ["disk_available_bytes"]

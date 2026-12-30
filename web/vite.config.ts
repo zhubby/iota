@@ -1,0 +1,23 @@
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+import tailwind from '@tailwindcss/vite'
+
+export default defineConfig({
+  plugins: [react(), tailwind()],
+  server: {
+    host: '127.0.0.1',
+    proxy: { '/api/': 'http://127.0.0.1:8080' },
+  },
+  build: {
+    outDir: '../crates/iota-http/src/console-dist',
+    emptyOutDir: true,
+    assetsInlineLimit: 0,
+    cssCodeSplit: false,
+    rollupOptions: {
+      output: {
+        entryFileNames: 'app.js',
+        assetFileNames: '[name][extname]',
+      },
+    },
+  },
+})

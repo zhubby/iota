@@ -1,0 +1,50 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+axum = { version = "0.8", features = ["json"] }
+clap = { version = "4.6", features = ["derive"] }
+config = "0.14"
+getrandom = "0.4"
+fs2 = "0.4.3"
+iota-broker = { path = "crates/iota-broker" }
+iota-core = { path = "crates/iota-core" }
+iota-device = { path = "crates/iota-device" }
+iota-assistant = { path = "crates/iota-assistant" }
+iota-flow = { path = "crates/iota-flow" }
+iota-flow-adapter = { path = "crates/iota-flow-adapter" }
+iota-flow-graph = { path = "crates/iota-flow-graph" }
+iota-http = { path = "crates/iota-http" }
+iota-mqtt = { path = "crates/iota-mqtt" }
+iota-protocol = { path = "crates/iota-protocol" }
+iota-runtime = { path = "crates/iota-runtime" }
+iota-site = { path = "crates/iota-site" }
+iota-site-service = { path = "crates/iota-site-service" }
+iota-storage = { path = "crates/iota-storage" }
+iota-site-runtime = { path = "crates/iota-site-runtime" }
+iota-scheduler = { path = "crates/iota-scheduler" }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+rusqlite = { version = "0.39", features = ["backup", "bundled"] }
+rumqttc = { version = "0.25.1", features = ["url"] }
+rumqttd = { version = "0.20.0", default-features = false, features = ["use-rustls", "verify-client-cert"] }
+serialport = { version = "4.10.1", default-features = false }
+socket2 = { version = "0.6", features = ["all"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+subtle = "2.6"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

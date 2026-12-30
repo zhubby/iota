@@ -1,0 +1,76 @@
+# IoTA 在线账号管理。首次启动前为每人独立生成高熵随机令牌，通过环境变量注入。
+# 首次导入成功后可移除所有 [[http.users]] 和引导变量，保留 manage_accounts = true。
+# 先确认两名管理员都可登录，再分别为对方轮换令牌。
+[site]
+id = "lab"
+database_path = "site-managed.sqlite"
+
+[http]
+bind = "127.0.0.1:8080"
+manage_accounts = true
+# 新个人令牌 30 天，浏览器会话 8 小时，最迟在个人令牌到期时结束。
+token_ttl_secs = 2592000
+session_ttl_secs = 28800
+run_published = false
+# 默认忽略所有转发头。只填受控的反向代理地址，确保入口覆盖客户端传入的 X-Forwarded-For。
+# trusted_proxies = ["192.0.2.10", "2001:db8:1::/48"]
+
+# Unix 在线管理可原子替换配置文件后向本站进程发送 SIGHUP。
+# 在「会话安全」核对启动和热更新审计、通知队列、归档故障及恢复时间。
+# admin 或同时具备 auditor、operator 的值班账号可以确认、记录和处理安全事件。
+# 自动排班默认关闭。管理员在「会话安全」编辑排班，或参考 examples/duty-schedule.json
+# 向 /api/v1/sites/lab/security/duty-schedule 提交。排班保存在本站 SQLite。
+# 个人通知在「我的通知」查看，无需启用下方 Webhook。
+# 热更新范围和失败回退见 docs/http-access.md。未配置代理时按直连 IP 统计。
+[http.security]
+window_secs = 60
+alert_threshold = 5
+source_limit = 10
+
+# 以下是新事件的默认时限。改派、重启或重载策略均不重置已有事件的期限。
+# 开启升级通知需同时配置下方 http.auth_notification，接收方须支持两类事件。
+[http.escalation]
+high_ack_secs = 300
+warning_ack_secs = 900
+resolution_secs = 3600
+notify = false
+
+# 可选，Unix 自动全量归档。只轮换本站校验通过的自动归档，不清理源库。
+# [http.audit_archive]
+# directory = "/var/lib/iota-private/audit"
+# interval_secs = 86400
+# keep_last = 7
+# max_age_days = 30
+
+# 可选，先替换为受控 HTTPS 接收地址并向进程注入专用令牌。
+# 接收方按 Idempotency-Key 去重。切勿把凭据写进 URL 或配置文件。
+# [http.auth_notification]
+# url = "https://alerts.example.org/iota"
+# token_env = "IOTA_AUTH_NOTIFICATION_TOKEN"
+# timeout_secs = 5
+# 每轮投递上限含首次，允许 1 至 100。耗尽后进入死信，需在「会话安全」手动重试。
+# max_attempts = 5
+
+[[http.users]]
+actor_id = "alice"
+token_env = "IOTA_HTTP_ALICE_TOKEN"
+roles = ["admin"]
+
+[[http.users]]
+actor_id = "bob"
+token_env = "IOTA_HTTP_BOB_TOKEN"
+roles = ["admin"]
+
+[[http.users]]
+actor_id = "chen"
+token_env = "IOTA_HTTP_CHEN_TOKEN"
+roles = ["viewer"]
+
+[broker]
+enabled = false
+
+[mqtt]
+enabled = false
+
+[linux_agent]
+enabled = false

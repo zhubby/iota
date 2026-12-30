@@ -1,0 +1,19 @@
+[package]
+name = "iota-device"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iota-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serialport.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+socket2.workspace = true

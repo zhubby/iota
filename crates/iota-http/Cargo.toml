@@ -1,0 +1,32 @@
+[package]
+name = "iota-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.21.7"
+tempfile.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+axum.workspace = true
+ipnet = "2"
+reqwest.workspace = true
+iota-assistant.workspace = true
+iota-device.workspace = true
+iota-flow-graph.workspace = true
+iota-site-service.workspace = true
+iota-site.workspace = true
+iota-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

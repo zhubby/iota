@@ -1,0 +1,12 @@
+{
+  "source": "examples/stalled.json",
+  "command_id": 1,
+  "result": "Unverified",
+  "deadline_ms": 35000,
+  "evidence": [
+    {"event_index": 3, "at_ms": 30000, "role": "trigger"},
+    {"event_index": 4, "at_ms": 30100, "role": "readback", "power": true, "rpm": 0},
+    {"event_index": 5, "at_ms": 30500, "role": "ack", "report_seq": 8}
+  ],
+  "missing": ["rpm_at_least_600_before_deadline"]
+}

@@ -1,0 +1,56 @@
+/* Credential and session status */
+.security-list { list-style: none; margin: 0; padding: 0; font-size: .9rem; }
+.security-list li { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; padding: 1rem 0; border-top: 1px solid var(--border); }
+.security-list li > div { flex: 1 1 20rem; display: grid; gap: .25rem; }
+.security-list li:last-child { padding-bottom: 0; }
+#security-panel dl { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr)); gap: .85rem; padding: .9rem; background: var(--subtle); border-radius: 3px; }
+#security-panel dd { margin: .1rem 0 0; font-variant-numeric: tabular-nums; }
+#security-panel #auth-policy { margin-bottom: .85rem; }
+#security-metrics .error, #stats-metrics .error { color: var(--danger); }
+#security-panel #stats-metrics { grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr)); }
+#incident-stats > .muted { margin: .65rem 0 0; }
+#stats-window { width: auto; font-size: .88rem; }
+#escalation-policy { display: flex; flex-wrap: wrap; gap: .3rem 1.4rem; padding: .75rem .9rem; background: var(--subtle); border-radius: 3px; margin-top: .85rem; }
+#incidents .filter-buttons { flex-wrap: wrap; }
+#incidents select { width: auto; font-size: .88rem; }
+#incidents .overdue { color: var(--danger); font-size: .82rem; }
+#retry-message { margin-bottom: .6rem; }
+.security-pages { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; margin-top: 1rem; gap: .75rem; }
+#policy-audit-list .changes { font-size: .83rem; display: grid; gap: .2rem .8rem; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); }
+#auth-alerts-list strong { color: var(--warning); }
+.security-list li > .auth-sources { display: flex; flex-wrap: wrap; gap: .45rem; }
+.auth-sources span { background: var(--subtle); padding: .25rem .5rem; border-radius: .35rem; font-size: .82rem; font-variant-numeric: tabular-nums; }
+@media (max-width: 700px) {
+  #incidents .section-title .filter-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  #incidents select { padding-inline: .3rem; }
+  #refresh-incidents { grid-column: 1 / -1; }
+  #escalation-policy { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .35rem .6rem; }
+  #escalation-policy strong, #stats-metrics div:last-child { grid-column: 1 / -1; }
+  #security-panel #stats-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem .5rem; }
+}
+
+/* Duty shifts, personal inbox and handover history */
+#notifications-filter { width: auto; font-size: .88rem; }
+#schedule-summary dd span { display: block; margin-top: .18rem; font-size: .8rem; font-weight: 400; }
+#schedule-summary dd .unavailable { color: var(--warning); }
+#schedule-form { margin-top: 1rem; }
+#schedule-fields { min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: 3px; padding: .85rem; }
+#schedule-legend { font-size: .86rem; color: var(--muted); padding: 0 .35rem; }
+#schedule-form .check { color: inherit; font-size: .92rem; }
+#schedule-start { appearance: none; min-height: 2.5rem; }
+#schedule-form .schedule-add { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: .45rem; margin: .75rem 0; }
+#schedule-form .filter-buttons { justify-content: flex-end; }
+#schedule-members { list-style: none; margin: 0 0 .5rem; padding: 0; font-size: .86rem; }
+#schedule-members li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; border-top: 1px solid var(--border); padding: .4rem 0; }
+#schedule-members li > span { flex: 1 1 8rem; }
+#schedule-members button { padding: .45rem .6rem; font-size: .8rem; }
+#schedule-history { margin-top: 1rem; }
+#refresh-schedule-history { margin: .8rem 0; }
+#notifications .security-list li > div { flex-basis: 12rem; }
+@media (max-width: 510px) {
+  #schedule-fields { padding: .6rem; }
+  #schedule-form .form-grid { grid-template-columns: minmax(0, 1fr); }
+  #schedule-start { padding-inline: .25rem; font-size: .77rem; }
+}
+
+#security-panel h2 { scroll-margin-top: 1.5rem; }

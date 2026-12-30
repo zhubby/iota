@@ -1,0 +1,25 @@
+[Unit]
+Description=IoTA Site Runtime
+After=network-online.target iota-linux-agent.service
+Wants=network-online.target iota-linux-agent.service
+
+[Service]
+Type=exec
+User=iota
+Group=iota
+# Keep relative database paths in private persistent storage.
+StateDirectory=iota
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/iota
+UMask=0007
+EnvironmentFile=-/etc/iota/site.env
+ExecStart=/usr/bin/iota serve --config /etc/iota/site.toml
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

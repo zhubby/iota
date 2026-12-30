@@ -1,0 +1,25 @@
+[Unit]
+Description=IoTA Q8B read-only disk agent
+After=local-fs.target
+
+[Service]
+Type=exec
+User=iota-agent
+Group=iota-q8b
+RuntimeDirectory=iota-q8b
+RuntimeDirectoryMode=0750
+StateDirectory=iota-q8b
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/libexec/iota-linux-agent --socket-path /run/iota-q8b/agent.sock --socket-mode 0660 --state-dir /var/lib/iota-q8b --site-id lab --device-id q8b-disk --disk-path / --interval-ms 5000
+Restart=always
+RestartSec=5s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

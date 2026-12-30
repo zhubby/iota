@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-134 -134 268 251">
+<defs>
+<pattern id="a-hatch" width="5" height="5" patternUnits="userSpaceOnUse"><path d="M-1 1l2-2M0 5l5-5M4 6l2-2" stroke="#323630" stroke-opacity=".55" stroke-width="1.2"/></pattern>
+<pattern id="a-vents" width="6.8" height="6.8" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.35" fill="#53564f"/></pattern>
+<g id="a-bolt"><circle r="4" fill="#c6c6bd" stroke="#252723" stroke-width="1.5"/><path d="M-2.7 0h5.4" stroke="#383b36" stroke-width="1.35"/></g>
+<g id="a-blade">
+<path d="M-13 -18C-17 -39 -8 -68 2 -78C18 -93 53 -70 64 -52C68 -45 64 -41 52 -39C32 -37 22 -24 18 -11Q5 -21 -13 -18Z" fill="#343832" stroke="#141612" stroke-width="1.3"/>
+<path d="M-11 -26Q-15 -48 4 -75C15 -86 46 -68 59 -53Q20 -62 -11 -26Z" fill="#464a44"/>
+<path d="M-13 -18C-17 -39 -8 -68 2 -78C18 -93 53 -70 64 -52" stroke="#747770" stroke-width="1.2" fill="none"/>
+</g>
+</defs>
+<path transform="rotate(-135)" stroke="#df4c15" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(-132.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-130.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-128.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-126)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-123.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(-121.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-119.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-117)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-114.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-112.5)" stroke="#df4c15" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(-110.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-108)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-105.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-103.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-101.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(-99)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-96.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-94.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-92.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-90)" stroke="#df4c15" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(-87.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-85.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-83.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-81)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-78.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(-76.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-74.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-72)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-69.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-67.5)" stroke="#df4c15" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(-65.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-63)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-60.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-58.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-56.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(-54)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-51.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-49.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-47.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-45)" stroke="#df4c15" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(-42.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-40.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-38.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-36)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-33.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(-31.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-29.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-27)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-24.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-22.5)" stroke="#df4c15" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(-20.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-18)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-15.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-13.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-11.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(-9)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-6.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-4.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(-2.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(0)" stroke="#df4c15" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(2.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(4.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(6.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(9)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(11.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(13.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(15.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(18)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(20.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(22.5)" stroke="#df4c15" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(24.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(27)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(29.25)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(31.5)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(33.75)" stroke="#df4c15" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(36)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(38.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(40.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(42.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(45)" stroke="#30332e" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(47.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(49.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(51.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(54)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(56.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(58.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(60.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(63)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(65.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(67.5)" stroke="#30332e" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(69.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(72)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(74.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(76.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(78.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(81)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(83.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(85.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(87.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(90)" stroke="#30332e" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(92.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(94.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(96.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(99)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(101.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(103.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(105.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(108)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(110.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(112.5)" stroke="#30332e" stroke-width="2.1" d="M0 -129v12"/>
+<path transform="rotate(114.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(117)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(119.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(121.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(123.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v9"/>
+<path transform="rotate(126)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(128.25)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(130.5)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(132.75)" stroke="#999c94" stroke-width="1.12" d="M0 -129v5"/>
+<path transform="rotate(135)" stroke="#30332e" stroke-width="2.1" d="M0 -129v12"/>
+<rect x="-99" y="-99" width="198" height="198" rx="13" fill="#dbdcd3" stroke="#74786f" stroke-width="1.5"/>
+<rect x="-94" y="-94" width="188" height="188" rx="10" fill="none" stroke="#a7aba0"/>
+<use href="#a-bolt" transform="translate(-87 -87) rotate(30)"/><use href="#a-bolt" transform="translate(-87 87) rotate(42)"/><use href="#a-bolt" transform="translate(87 -87) rotate(54)"/><use href="#a-bolt" transform="translate(87 87) rotate(66)"/>
+<circle r="94" fill="#f6f6f0" stroke="#2f332c" stroke-width="2.8"/>
+<circle r="89" fill="url(#a-hatch)" stroke="#8b8f85"/>
+<use href="#a-blade" transform="rotate(0.00)"/><use href="#a-blade" transform="rotate(51.43)"/><use href="#a-blade" transform="rotate(102.86)"/><use href="#a-blade" transform="rotate(154.29)"/><use href="#a-blade" transform="rotate(205.71)"/><use href="#a-blade" transform="rotate(257.14)"/><use href="#a-blade" transform="rotate(308.57)"/>
+<circle r="27" fill="#242823" stroke="#181b17" stroke-width="2.2"/>
+<circle r="21" fill="none" stroke="#62665e"/>
+<circle r="13" fill="#f25d21"/>
+<circle r="5" fill="#232622"/>
+</svg>

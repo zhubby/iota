@@ -1,0 +1,25 @@
+[Unit]
+Description=IoTA Q8B read-only thermal MQTT publisher
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=iota-mqtt
+Group=iota-mqtt
+StateDirectory=iota-thermal
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/iota-q8b/broker.env
+ExecStart=/usr/local/libexec/iota-q8b-thermal ${BROKER_HOST} ${BROKER_PORT} /etc/iota-q8b/ca.pem /etc/iota-q8b/current/device.pem /etc/iota-q8b/current/device.key /sys/class/thermal/thermal_zone0/temp /var/lib/iota-thermal
+Restart=always
+RestartSec=8s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

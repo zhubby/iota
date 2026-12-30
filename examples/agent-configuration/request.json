@@ -1,0 +1,14 @@
+{
+  "target": {"site_id": "lab", "device_id": "q8b-disk", "agent_id": "q8b"},
+  "job_id": 1,
+  "expires_at_ms": 16000,
+  "change": {
+    "request_id": "change-01",
+    "boot_id": 7,
+    "expected_revision": 1,
+    "action": {
+      "kind": "apply",
+      "settings": {"interval_ms": 5000, "low_bytes": 1073741824, "recover_bytes": 2147483648}
+    }
+  }
+}

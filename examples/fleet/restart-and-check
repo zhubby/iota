@@ -1,0 +1,9 @@
+#!/bin/sh
+# Optional fixed check for a user service whose ExecStart uses this directory's current link.
+set -eu
+systemctl --user restart iota-linux-agent.service
+sleep 5
+systemctl --user is-active --quiet iota-linux-agent.service
+pid=$(systemctl --user show -p MainPID --value iota-linux-agent.service)
+test "$pid" -gt 1
+test "$(readlink -f "/proc/$pid/exe")" = "$(readlink -f current)"

@@ -1,0 +1,48 @@
+[site]
+id = "lab"
+database_path = "/var/lib/iota/site.sqlite"
+
+[http]
+bind = "0.0.0.0:8080"
+manage_accounts = true
+run_published = false
+
+[[http.users]]
+actor_id = "admin"
+token_env = "IOTA_ADMIN_TOKEN"
+roles = ["admin"]
+
+[[http.users]]
+actor_id = "duty"
+token_env = "IOTA_DUTY_TOKEN"
+roles = ["auditor", "operator"]
+
+[broker]
+enabled = false
+[mqtt]
+enabled = true
+broker_url = "mqtts://broker:8883"
+client_id = "lab-q8b-site"
+tls_ca_path = "/etc/iota-tls/ca.pem"
+tls_client_cert_path = "/etc/iota-tls/iota-site.pem"
+tls_client_key_path = "/etc/iota-tls/iota-site.key"
+allowed_devices = ["q8b-thermal"]
+credential_refresh_interval_ms = 5000
+
+[linux_agent]
+enabled = true
+transport = "mqtt"
+remote_configuration = true
+agent_id = "q8b"
+
+[[linux_agent.bindings]]
+agent_id = "q8b"
+site_id = "lab"
+device_id = "q8b-disk"
+points = [
+  "disk_available_bytes", "disk_total_bytes", "disk_used_percent",
+  "cpu_usage_percent", "cpu_cores", "load_1m", "load_5m", "load_15m",
+  "memory_total_bytes", "memory_available_bytes", "memory_used_percent",
+  "network_rx_bytes", "network_tx_bytes", "temperature_celsius",
+  "uptime_seconds", "kernel_major", "kernel_minor",
+]

@@ -1,0 +1,23 @@
+services:
+  site:
+    image: iota-site:local
+    build:
+      context: ../../target/iota-docker
+      dockerfile: ../../examples/docker/Dockerfile
+      args:
+        BASE: ${IOTA_BASE:-alpine:3.23}
+    user: "${IOTA_UID:-10001}:${IOTA_GID:-10001}"
+    ports:
+      - "127.0.0.1:${IOTA_PORT:-18080}:8080"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev,noexec
+      - /run/iota:mode=0700,uid=${IOTA_UID:-10001},gid=${IOTA_GID:-10001},nosuid,nodev,noexec
+    volumes:
+      - ${IOTA_HOME:?Set IOTA_HOME}/config:/etc/iota:ro
+      - ${IOTA_HOME}/data:/var/lib/iota
+      - ${IOTA_HOME}/admin.token:/run/secrets/admin:ro
+      - ${IOTA_HOME}/duty.token:/run/secrets/duty:ro

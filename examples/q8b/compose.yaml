@@ -1,0 +1,22 @@
+services:
+  site:
+    platform: linux/arm64
+    volumes:
+      - ${IOTA_HOME}/station-tls:/etc/iota-tls:ro
+  broker:
+    image: public.ecr.aws/docker/library/eclipse-mosquitto:2.0
+    platform: linux/arm64
+    entrypoint: ["/usr/sbin/mosquitto", "-c", "/etc/iota-broker/mosquitto.conf"]
+    user: "${IOTA_UID:?}:${IOTA_GID:?}"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${IOTA_TAIL_IP:?Set the site Tailscale IPv4}:18883:8883"
+    volumes:
+      - ${IOTA_HOME}/broker:/etc/iota-broker:ro
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "3"

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "rule": {"above": 35, "reset_below": 30, "hold_ms": 30000, "max_gap_ms": 15000},
+  "events": [
+    {"at_ms": 0,     "input": {"type": "temperature", "boot_id": 12, "seq": 1, "celsius": 36.5}},
+    {"at_ms": 10000, "input": {"type": "temperature", "boot_id": 12, "seq": 2, "celsius": 36.5}},
+    {"at_ms": 15000, "input": {"type": "temperature", "boot_id": 12, "seq": 2, "celsius": 28}},
+    {"at_ms": 20000, "input": {"type": "temperature", "boot_id": 12, "seq": 3, "celsius": 37}},
+    {"at_ms": 25000, "input": {"type": "fan", "boot_id": 8, "seq": 7, "power": false, "rpm": 0}},
+    {"at_ms": 30000, "input": {"type": "temperature", "boot_id": 12, "seq": 4, "celsius": 37.2}},
+    {"at_ms": 30100, "input": {"type": "applied", "boot_id": 8, "command_id": 1, "report_seq": 8}},
+    {"at_ms": 30200, "input": {"type": "fan", "boot_id": 8, "seq": 8, "power": true, "rpm": 0}},
+    {"at_ms": 30500, "input": {"type": "fan", "boot_id": 8, "seq": 9, "power": true, "rpm": 1260}},
+    {"at_ms": 40000, "input": {"type": "temperature", "boot_id": 12, "seq": 5, "celsius": 37.6}}
+  ]
+}

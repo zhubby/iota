@@ -1,0 +1,10 @@
+user iota-site
+topic read iota/v1/lab/q8b-thermal/manifest
+topic read iota/v1/lab/q8b-thermal/availability
+topic read iota/v1/lab/q8b-thermal/report
+topic read iota/v1/lab/q8b-thermal/ack
+
+user q8b-thermal
+topic write iota/v1/lab/q8b-thermal/manifest
+topic write iota/v1/lab/q8b-thermal/availability
+topic write iota/v1/lab/q8b-thermal/report

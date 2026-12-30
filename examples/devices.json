@@ -1,0 +1,23 @@
+{
+  "last_event_id": 3,
+  "devices": [
+    {
+      "site_id": "lab",
+      "device_id": "fan-01",
+      "manifest_revision": 1,
+      "points": ["power", "rpm"],
+      "units": {"rpm": "rpm"},
+      "boot_id": 8,
+      "online": true,
+      "last_seq": 1,
+      "last_report": {
+        "boot_id": 8,
+        "seq": 1,
+        "revision": 1,
+        "sampled_at_ms": 1798468200000,
+        "values": {"power": false, "rpm": 0}
+      },
+      "commands": []
+    }
+  ]
+}

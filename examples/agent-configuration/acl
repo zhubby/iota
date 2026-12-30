@@ -1,0 +1,28 @@
+user iota-site
+topic read iota/v1/lab/q8b-thermal/manifest
+topic read iota/v1/lab/q8b-thermal/availability
+topic read iota/v1/lab/q8b-thermal/report
+topic read iota/v1/lab/q8b-thermal/ack
+topic read iota/v1/lab/q8b-disk/manifest
+topic read iota/v1/lab/q8b-disk/availability
+topic read iota/v1/lab/q8b-disk/report
+topic read iota/v1/lab/q8b-disk/agent/q8b/queue
+topic read iota/v1/lab/q8b-disk/agent/q8b/alert
+topic write iota/v1/lab/q8b-disk/agent/q8b/receipt
+topic write iota/v1/lab/q8b-disk/agent/q8b/configuration/request
+topic read iota/v1/lab/q8b-disk/agent/q8b/configuration/report
+
+user q8b-thermal-direct
+topic write iota/v1/lab/q8b-thermal/manifest
+topic write iota/v1/lab/q8b-thermal/availability
+topic write iota/v1/lab/q8b-thermal/report
+
+user q8b-disk-direct
+topic write iota/v1/lab/q8b-disk/manifest
+topic write iota/v1/lab/q8b-disk/availability
+topic write iota/v1/lab/q8b-disk/report
+topic write iota/v1/lab/q8b-disk/agent/q8b/queue
+topic write iota/v1/lab/q8b-disk/agent/q8b/alert
+topic read iota/v1/lab/q8b-disk/agent/q8b/receipt
+topic read iota/v1/lab/q8b-disk/agent/q8b/configuration/request
+topic write iota/v1/lab/q8b-disk/agent/q8b/configuration/report

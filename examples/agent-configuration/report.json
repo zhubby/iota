@@ -1,0 +1,11 @@
+{
+  "target": {"site_id": "lab", "device_id": "q8b-disk", "agent_id": "q8b"},
+  "boot_id": 7,
+  "seq": 2,
+  "effective": {
+    "revision": 2,
+    "settings": {"interval_ms": 5000, "low_bytes": 1073741824, "recover_bytes": 2147483648},
+    "previous": {"interval_ms": 10000, "low_bytes": 1073741824, "recover_bytes": 2147483648}
+  },
+  "result": {"job_id": 1, "accepted": true, "sample_seq": null}
+}

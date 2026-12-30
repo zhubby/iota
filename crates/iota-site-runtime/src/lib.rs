@@ -46,6 +46,7 @@ use iota_scheduler::{OnlineScheduler, RuntimeEventBridge, ScheduledEvent};
 use iota_site_service::{ServiceError, SiteService};
 use iota_storage::{
     FlowCursor, FlowRunPathEntry, FlowRunRecord, FlowRunState, OutboxItem, OutboxState,
+    TimescaleDbConfig, TimescaleDbStore,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -234,7 +235,18 @@ impl Default for MqttSection {
     }
 }
 
-/// Site identity and SQLite path.
+/// Durable storage backend selected by the site process.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseBackend {
+    /// SQLite remains available to deterministic tests and local recovery tools.
+    #[default]
+    Sqlite,
+    /// PostgreSQL with the TimescaleDB extension.
+    Timescaledb,
+}
+
+/// Site identity and durable storage settings.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SiteSection {
@@ -242,6 +254,18 @@ pub struct SiteSection {
     pub id: String,
     /// SQLite database path.
     pub database_path: PathBuf,
+    /// Selected durable storage backend.
+    #[serde(default)]
+    pub database_backend: DatabaseBackend,
+    /// PostgreSQL/TimescaleDB URL. Prefer supplying this through an environment override.
+    #[serde(default)]
+    pub database_url: Option<String>,
+    /// Environment variable containing the PostgreSQL/TimescaleDB URL.
+    #[serde(default)]
+    pub database_url_env: Option<String>,
+    /// Private file containing the PostgreSQL/TimescaleDB URL.
+    #[serde(default)]
+    pub database_url_file: Option<PathBuf>,
 }
 
 /// HTTP deployment settings.
@@ -489,6 +513,10 @@ impl Default for SiteConfig {
             site: SiteSection {
                 id: "lab".to_owned(),
                 database_path: PathBuf::from("site.sqlite"),
+                database_backend: DatabaseBackend::Sqlite,
+                database_url: None,
+                database_url_env: None,
+                database_url_file: None,
             },
             http: HttpSection::default(),
             broker: BrokerSection {
@@ -544,6 +572,65 @@ impl SiteConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.site.id.trim().is_empty() {
             return Err(ConfigError::Invalid("site.id must not be empty".into()));
+        }
+        match self.site.database_backend {
+            DatabaseBackend::Sqlite => {
+                if self.site.database_url.is_some()
+                    || self.site.database_url_env.is_some()
+                    || self.site.database_url_file.is_some()
+                {
+                    return Err(ConfigError::Invalid(
+                        "site.database_url and site.database_url_env require database_backend=timescaledb".into(),
+                    ));
+                }
+            }
+            DatabaseBackend::Timescaledb => {
+                let sources = [
+                    self.site.database_url.is_some(),
+                    self.site.database_url_env.is_some(),
+                    self.site.database_url_file.is_some(),
+                ];
+                if sources.iter().filter(|set| **set).count() != 1 {
+                    return Err(ConfigError::Invalid(
+                        "timescaledb requires exactly one of site.database_url or site.database_url_env".into(),
+                    ));
+                }
+                if self
+                    .site
+                    .database_url_env
+                    .as_deref()
+                    .is_some_and(|name| name.trim().is_empty())
+                {
+                    return Err(ConfigError::Invalid(
+                        "site.database_url_env must not be empty".into(),
+                    ));
+                }
+                if self
+                    .site
+                    .database_url
+                    .as_deref()
+                    .is_some_and(|url| url.trim().is_empty())
+                {
+                    return Err(ConfigError::Invalid(
+                        "site.database_url must not be empty".into(),
+                    ));
+                }
+                if self
+                    .site
+                    .database_url_file
+                    .as_ref()
+                    .is_some_and(|path| path.as_os_str().is_empty())
+                {
+                    return Err(ConfigError::Invalid(
+                        "site.database_url_file must not be empty".into(),
+                    ));
+                }
+                if let Some(url) = self.site.database_url.as_deref() {
+                    TimescaleDbConfig::new(url).map_err(|error| {
+                        ConfigError::Invalid(format!("site.database_url is invalid: {error}"))
+                    })?;
+                }
+            }
         }
         self.http.validate_users()?;
         if let Some(key) = self
@@ -987,7 +1074,8 @@ fn load_site_config(
             .set_default(
                 "site.database_path",
                 defaults.site.database_path.to_string_lossy().into_owned(),
-            )?;
+            )?
+            .set_default("site.database_backend", "sqlite")?;
     }
     let settings = builder
         .set_default("http.bind", defaults.http.bind.to_string())?
@@ -1102,6 +1190,12 @@ pub enum RuntimeError {
     /// Opening the site store failed.
     #[error(transparent)]
     Service(#[from] ServiceError),
+    /// TimescaleDB could not be opened or passed its schema health check.
+    #[error("TimescaleDB startup failed: {0}")]
+    TimescaleDb(#[from] iota_storage::TimescaleDbError),
+    /// The TimescaleDB foundation is ready, but the full site storage adapter is still being ported.
+    #[error("TimescaleDB is configured, but the full site storage adapter is not yet available")]
+    TimescaleDbAdapterPending,
     /// HTTP router construction failed.
     #[error(transparent)]
     Http(#[from] HttpConfigError),
@@ -1117,6 +1211,9 @@ pub enum RuntimeError {
     /// External Broker ACL artifact could not be written.
     #[error("external Broker ACL artifact I/O failed: {0}")]
     AclIo(#[source] std::io::Error),
+    /// The blocking TimescaleDB startup task could not be joined.
+    #[error("TimescaleDB startup task failed: {0}")]
+    TimescaleDbStartup(String),
     /// External Mosquitto deployment failed.
     #[error("external Broker deployment failed: {0}")]
     ExternalBrokerDeployment(#[from] iota_broker::MosquittoDeploymentError),
@@ -2500,7 +2597,54 @@ impl SiteProcess {
         } else {
             Some(self.config.http.directory(&self.config.site.id, None)?)
         };
-        let service = SiteService::open(&self.config.site.database_path, &self.config.site.id)?;
+        let service = match self.config.site.database_backend {
+            DatabaseBackend::Sqlite => {
+                SiteService::open(&self.config.site.database_path, &self.config.site.id)?
+            }
+            DatabaseBackend::Timescaledb => {
+                let url = self
+                    .config
+                    .site
+                    .database_url
+                    .clone()
+                    .or_else(|| {
+                        self.config
+                            .site
+                            .database_url_env
+                            .as_deref()
+                            .and_then(|name| env::var(name).ok())
+                    })
+                    .or_else(|| {
+                        self.config
+                            .site
+                            .database_url_file
+                            .as_ref()
+                            .and_then(|path| fs::read_to_string(path).ok())
+                    })
+                    .ok_or_else(|| {
+                        RuntimeError::Config(ConfigError::Invalid(
+                            "TimescaleDB URL environment variable is missing".into(),
+                        ))
+                    })?;
+                tokio::task::spawn_blocking(
+                    move || -> Result<(), iota_storage::TimescaleDbError> {
+                        let url = url.trim().to_owned();
+                        let config = TimescaleDbConfig::new(url)?;
+                        let mut store = TimescaleDbStore::connect(&config)?;
+                        let health = store.health()?;
+                        if !health.hypertables_ready {
+                            return Err(iota_storage::TimescaleDbError::InvalidSchema(
+                                "TimescaleDB hypertables are incomplete".into(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .map_err(|error| RuntimeError::TimescaleDbStartup(error.to_string()))??;
+                return Err(RuntimeError::TimescaleDbAdapterPending);
+            }
+        };
         let shared_service = iota_http::shared_service(service);
         self.run_with_users(shared_service, users, shutdown).await
     }

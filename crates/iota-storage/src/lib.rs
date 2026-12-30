@@ -39,6 +39,7 @@ mod security;
 mod security_ops;
 mod sessions;
 pub mod telemetry;
+pub mod timescaledb;
 pub use accounts::{AccountRecord, valid_actor_id};
 pub use alert_audit::{AlertAction, AlertAuditEntry, AlertAuditPage, AlertChange, AlertStatus};
 pub use alerts::{
@@ -66,6 +67,10 @@ pub use security_ops::{
     PolicyRejection, PolicySummary, SecurityStatus, read_policy_audit,
 };
 pub use sessions::SessionInfo;
+pub use timescaledb::{
+    TIMESCALE_SCHEMA_VERSION, TimescaleDbConfig, TimescaleDbError, TimescaleDbHealth,
+    TimescaleDbStore,
+};
 
 /// A persisted, unpublished flow draft.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

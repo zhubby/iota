@@ -1,4 +1,21 @@
 services:
+  timescaledb:
+    image: timescale/timescaledb:2.17.2-pg16
+    environment:
+      POSTGRES_DB: ${IOTA_DB_NAME:-iota}
+      POSTGRES_USER: ${IOTA_DB_USER:-iota}
+      POSTGRES_PASSWORD_FILE: /run/secrets/timescaledb_password
+    secrets:
+      - timescaledb_password
+    volumes:
+      - ${IOTA_HOME:?Set IOTA_HOME}/timescaledb:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
   site:
     image: iota-site:local
     build:
@@ -10,6 +27,12 @@ services:
     ports:
       - "127.0.0.1:${IOTA_PORT:-18080}:8080"
     restart: unless-stopped
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    environment:
+      IOTA_CONFIG_SITE__DATABASE_BACKEND: timescaledb
+      IOTA_CONFIG_SITE__DATABASE_URL_FILE: /run/secrets/timescaledb_url
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -18,6 +41,12 @@ services:
       - /run/iota:mode=0700,uid=${IOTA_UID:-10001},gid=${IOTA_GID:-10001},nosuid,nodev,noexec
     volumes:
       - ${IOTA_HOME:?Set IOTA_HOME}/config:/etc/iota:ro
-      - ${IOTA_HOME}/data:/var/lib/iota
       - ${IOTA_HOME}/admin.token:/run/secrets/admin:ro
       - ${IOTA_HOME}/duty.token:/run/secrets/duty:ro
+      - ${IOTA_HOME}/timescaledb.url:/run/secrets/timescaledb_url:ro
+
+secrets:
+  timescaledb_password:
+    file: ${IOTA_HOME:?Set IOTA_HOME}/timescaledb.password
+  timescaledb_url:
+    file: ${IOTA_HOME:?Set IOTA_HOME}/timescaledb.url

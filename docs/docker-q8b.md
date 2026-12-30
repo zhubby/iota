@@ -13,17 +13,27 @@ set -eu
 umask 077
 export IOTA_HOME="$HOME/.local/share/iota/q8b"
 export IOTA_UID="$(id -u)" IOTA_GID="$(id -g)"
-mkdir -p "$IOTA_HOME"/config "$IOTA_HOME"/data "$IOTA_HOME"/ipc target/iota-docker
+mkdir -p "$IOTA_HOME"/config "$IOTA_HOME"/data "$IOTA_HOME"/timescaledb "$IOTA_HOME"/ipc target/iota-docker
 if [ ! -e "$IOTA_HOME/config/site.toml" ]; then
   install -m 0600 examples/docker/site.toml "$IOTA_HOME/config/site.toml"
 fi
-if [ ! -e "$IOTA_HOME/data/site.sqlite" ]; then
-  for actor in admin duty; do
-    if [ ! -e "$IOTA_HOME/$actor.token" ]; then
-      openssl rand -hex 32 > "$IOTA_HOME/$actor.token"
-    fi
-  done
+for actor in admin duty; do
+  if [ ! -e "$IOTA_HOME/$actor.token" ]; then
+    openssl rand -hex 32 > "$IOTA_HOME/$actor.token"
+  fi
+done
+if [ ! -e "$IOTA_HOME/timescaledb.password" ]; then
+  openssl rand -hex 32 > "$IOTA_HOME/timescaledb.password"
+  chmod 0600 "$IOTA_HOME/timescaledb.password"
 fi
+printf 'postgresql://iota:%s@timescaledb:5432/iota\n' "$(cat "$IOTA_HOME/timescaledb.password")" > "$IOTA_HOME/timescaledb.url"
+chmod 0600 "$IOTA_HOME/timescaledb.url"
+cat > "$IOTA_HOME/compose.env" <<EOF
+IOTA_HOME=$IOTA_HOME
+IOTA_UID=$IOTA_UID
+IOTA_GID=$IOTA_GID
+EOF
+chmod 0600 "$IOTA_HOME/compose.env"
 test -s "$IOTA_HOME/admin.token" && test -s "$IOTA_HOME/duty.token" || exit 1
 
 export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
@@ -33,12 +43,12 @@ export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
 export CARGO_PROFILE_DEV_DEBUG=0
 cargo build --target aarch64-unknown-linux-musl --locked -p iota -p iota-linux-agent
 aarch64-linux-musl-strip -o target/iota-docker/iota target/aarch64-unknown-linux-musl/debug/iota
-docker compose -p iota-q8b -f examples/docker/compose.yaml up -d --build --wait --wait-timeout 40
+docker compose -p iota-q8b -f examples/docker/compose.yaml --env-file "$IOTA_HOME/compose.env" up -d --build --wait --wait-timeout 40
 curl --noproxy '*' -fsS http://127.0.0.1:18080/healthz
 curl --noproxy '*' -fsS http://127.0.0.1:18080/readyz
 ```
 
-[镜像](../examples/docker/Dockerfile)默认从 Alpine 3.23 复制 BusyBox、musl 和 CA 根证书到空镜像。本次 Docker Hub 拉取超时，构建时用 `IOTA_BASE` 选择已缓存的 ARM64 Alpine 系 Caddy 镜像作为这三项文件的来源。容器只运行 IoTA，使用非特权用户、只读根文件系统，移除全部 capabilities。数据库位于 `$IOTA_HOME/data/site.sqlite`。已有数据库升级到 schema 17 前先停站备份，回退用原备份。
+[镜像](../examples/docker/Dockerfile)默认从 Alpine 3.23 复制 BusyBox、musl 和 CA 根证书到空镜像。本次 Docker Hub 拉取超时，构建时用 `IOTA_BASE` 选择已缓存的 ARM64 Alpine 系 Caddy 镜像作为这三项文件的来源。站点使用内部网络中的 TimescaleDB 空库，数据库卷位于 `$IOTA_HOME/timescaledb`。本次开发切换不会导入旧 SQLite 数据。若需回退，保留旧 SQLite 备份并恢复旧配置，不要把两套数据混称为同一历史库。
 
 打开 [工作台](http://127.0.0.1:18080/)，填入站点 `lab` 和对应的个人令牌。`admin.token` 用于管理员，`duty.token` 用于具有审计和处置权限的值班人员。令牌仅在首次初始化时导入账号，轮换后使用最新签发值，重启不会重置账号。参见[管理员恢复](http-access.md#管理员恢复)。[站点配置](../examples/docker/site.toml)默认关闭 Linux Agent、MQTT、Broker 和已发布流程执行。可在「会话安全」核对[轮班与交接](http-access.md#自动排班与事件分派)，自动排班默认关闭。
 

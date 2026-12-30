@@ -290,6 +290,10 @@ fn serve(
         site: SiteSection {
             id: site_id.to_string_lossy().into_owned(),
             database_path: database_path.into(),
+            database_backend: Default::default(),
+            database_url: None,
+            database_url_env: None,
+            database_url_file: None,
         },
         http: HttpSection {
             bind: address,

@@ -80,6 +80,39 @@ fn config_environment_overrides_use_the_scoped_double_underscore_prefix() {
 }
 
 #[test]
+fn timescaledb_backend_requires_one_private_url_source() {
+    let path = temp_config_path("timescaledb");
+    fs::write(
+        &path,
+        r#"
+[site]
+id = "lab"
+database_backend = "timescaledb"
+database_url_env = "IOTA_DATABASE_URL"
+"#,
+    )
+    .expect("write config");
+    let config = load_config(&path).expect("load TimescaleDB config");
+    assert_eq!(
+        config.site.database_backend,
+        iota_site_runtime::DatabaseBackend::Timescaledb
+    );
+    assert_eq!(
+        config.site.database_url_env.as_deref(),
+        Some("IOTA_DATABASE_URL")
+    );
+
+    fs::write(
+        &path,
+        "[site]\nid = \"lab\"\ndatabase_backend = \"timescaledb\"\n",
+    )
+    .expect("rewrite config");
+    let error = load_config(&path).expect_err("missing URL source must fail closed");
+    assert!(error.to_string().contains("exactly one"));
+    fs::remove_file(path).expect("remove config");
+}
+
+#[test]
 fn http_actor_permissions_load_from_file_and_environment() {
     let path = temp_config_path("http-permissions");
     fs::write(

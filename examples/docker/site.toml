@@ -1,6 +1,7 @@
 [site]
 id = "lab"
-database_path = "/var/lib/iota/site.sqlite"
+database_backend = "timescaledb"
+database_url_file = "/run/secrets/timescaledb_url"
 
 [http]
 bind = "0.0.0.0:8080"

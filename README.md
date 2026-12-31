@@ -2,7 +2,7 @@
 
 IoTA 是用 Rust 从头开发的本地物联网平台。目标是让自制单片机、串口子设备和 Linux 开发板用同一份能力清单接入，按点位编排跨设备动作，并保留动作是否生效的证据。
 
-**当前里程碑 M0 可离线运行，M1a 离线协议契约、M1b 纯领域站点中枢前置和 M2a 流程图校验、纯领域离线试跑单元已实现，P06 助手证据答案校验器、P09 适配器契约前置、P10 调度事务前置、P11 命令事件桥接、P12 只读生态桥前置、P13 transport-neutral 在线调度前置、P14 MQTT 适配器契约、P15 站点 MQTT 运行时接入、P16 在线调度与运行追踪、P17 M2b 离线审批契约前置、P18 站点审批审计存储与发布前事务校验、P19 审批权限校验与草稿持久化接入、P20 草稿丢弃、审批撤销与 HTTP 错误契约、P21 草稿与审批审计重启恢复、幂等契约、P22 SQLite schema 迁移/并发冲突/发布幂等验证、P23 隔离生产数据库迁移演练与回滚验证、M1c 串口/RS485 与 Linux Agent 软件契约以及 M2b 软件工作台闭环已实现。独立 Linux Agent 已能只读采集磁盘空间，通过 Unix socket 上报并由站点持久化低空间和恢复告警。** 离线演示用虚拟时间回放温度板和风扇板的消息。回放程序只读取场景文件并输出执行轨迹，不连接网络、串口或真实硬件。协议 crate 可以独立校验 v1 JSON 报文、连接代次和命令幂等边界，`iota-site` 可以接收已解码事件、输出只读快照并从版本化事件边界恢复，流程图 crate 可以独立校验和试跑温控图，`iota-assistant` 可以在不调用模型的情况下校验结构化答案的终态、事件引用、截止时间和缺失证据，并校验绑定图摘要、设备范围、策略版本和有效期的不可变审批记录，站点服务可将审批审计和软件活动版本切换放入同一事务，`iota-device` 提供传输中立的帧和来源契约，`iota-mqtt` 使用成熟的 `rumqttc` 客户端完成 ConnAck、QoS 1 SubAck、发布与接收事件循环，并提供站点和设备授权、重连重订阅、入站帧校验和命令交接，`iota-broker` 使用成熟的 `rumqttd` 提供嵌入式 Broker 配置边界，`iota-site-runtime` 提供站点级配置文件加载、SQLite/HTTP/Broker 装配、真实 MQTT 接收循环、Linux Agent IPC 接收、上线/清单/报告/ACK 摄取、主机健康告警持久化、命令发件箱派发和受控停止，`iota-site-service` 可以原子提交事件、命令发件箱、流程游标和运行记录，`iota-scheduler` 可以重放已提交事件、生成确定性的命令事件，并在同一检查点提交命令、游标和运行证据，`iota-bridge` 可以生成只读实体和事件投影。Broker ACL 生成、TLS 契约、进程内凭据与 TLS 材料轮换以及缺失材料的 fail-closed 撤销路径已实现。本机外部 Mosquitto 部署器的配置检查、原子安装、启动、reload、停止、状态回读和失败回滚测试已完成，模拟设备只读联调也已完成。M2b 工作台已提供中文结构化编排、草稿保存、离线试跑、审批、发布、暂停、恢复和运行查询，运行开关由配置显式控制。真实模型、生产 Broker 部署与撤销、实板控制和双板联动仍待验收。具体串口适配器已提供 `serialport` OS 端口包装，Linux Agent 已通过本机子进程与站点的 SQLite 回读测试和 Linux 容器内的磁盘阈值测试。串口端口和 RS485 收发器仍待实测。
+**当前里程碑 M0 可离线运行，M1a 离线协议契约、M1b 纯领域站点中枢前置和 M2a 流程图校验、纯领域离线试跑单元已实现，P06 助手证据答案校验器、P09 适配器契约前置、P10 调度事务前置、P11 命令事件桥接、P12 只读生态桥前置、P13 transport-neutral 在线调度前置、P14 MQTT 适配器契约、P15 站点 MQTT 运行时接入、P16 在线调度与运行追踪、P17 M2b 离线审批契约前置、P18 站点审批审计存储与发布前事务校验、P19 审批权限校验与草稿持久化接入、P20 草稿丢弃、审批撤销与 HTTP 错误契约、P21 草稿与审批审计重启恢复、幂等契约、P22 SQLite schema 迁移/并发冲突/发布幂等验证、P23 旧 SQLite 隔离迁移演练与回滚验证、M1c 串口/RS485 与 Linux Agent 软件契约以及 M2b 软件工作台闭环已实现。独立 Linux Agent 已能只读采集磁盘空间，通过 Unix socket 上报并由站点持久化低空间和恢复告警。** 离线演示用虚拟时间回放温度板和风扇板的消息。回放程序只读取场景文件并输出执行轨迹，不连接网络、串口或真实硬件。协议 crate 可以独立校验 v1 JSON 报文、连接代次和命令幂等边界，`iota-site` 可以接收已解码事件、输出只读快照并从版本化事件边界恢复，流程图 crate 可以独立校验和试跑温控图，`iota-assistant` 可以在不调用模型的情况下校验结构化答案的终态、事件引用、截止时间和缺失证据，并校验绑定图摘要、设备范围、策略版本和有效期的不可变审批记录，站点服务可将审批审计和软件活动版本切换放入同一事务，`iota-device` 提供传输中立的帧和来源契约，`iota-mqtt` 使用成熟的 `rumqttc` 客户端完成 ConnAck、QoS 1 SubAck、发布与接收事件循环，并提供站点和设备授权、重连重订阅、入站帧校验和命令交接，`iota-broker` 使用成熟的 `rumqttd` 提供嵌入式 Broker 配置边界，`iota-site-runtime` 提供站点级配置文件加载、TimescaleDB/HTTP/Broker 装配、真实 MQTT 接收循环、Linux Agent IPC 接收、上线/清单/报告/ACK 摄取、主机健康告警持久化、命令发件箱派发和受控停止，`iota-site-service` 可以原子提交事件、命令发件箱、流程游标和运行记录，`iota-scheduler` 可以重放已提交事件、生成确定性的命令事件，并在同一检查点提交命令、游标和运行证据，`iota-bridge` 可以生成只读实体和事件投影。Broker ACL 生成、TLS 契约、进程内凭据与 TLS 材料轮换以及缺失材料的 fail-closed 撤销路径已实现。本机外部 Mosquitto 部署器的配置检查、原子安装、启动、reload、停止、状态回读和失败回滚测试已完成，模拟设备只读联调也已完成。M2b 工作台已提供中文结构化编排、草稿保存、离线试跑、审批、发布、暂停、恢复和运行查询，运行开关由配置显式控制。真实模型、生产 Broker 部署与撤销、实板控制和双板联动仍待验收。具体串口适配器已提供 `serialport` OS 端口包装，Linux Agent 已通过本机子进程与站点的 TimescaleDB 回读测试和 Linux 容器内的磁盘阈值测试。串口端口和 RS485 收发器仍待实测。
 
 ## 从这里开始
 
@@ -22,11 +22,11 @@ IoTA 是用 Rust 从头开发的本地物联网平台。目标是让自制单片
 
 **P30 已完成[通知队列监控与归档失败告警](docs/http-access.md#通知队列与归档告警)、[策略变更审计](docs/http-access.md#策略变更审计)和[安全事件处置](docs/http-access.md#安全事件处置)。** 在线管理站点的「会话安全」可查看重试、暂停、归档故障和策略历史。管理员或兼具审计和操作权限的值班人员可确认事件、记录进展和结案，系统恢复时间独立保留。
 
-**P29 已完成[可信反向代理](docs/http-access.md#可信反向代理)、[异常认证通知](docs/http-access.md#异常认证通知)、[审计自动归档与保留](docs/http-access.md#自动归档与保留策略)和[安全策略热更新](docs/http-access.md#安全策略热更新)。** 在线管理默认忽略转发头，关闭通知和自动归档。按[配置示例](examples/site-managed.toml)显式启用。Unix 站点进程支持 SIGHUP 整版重载，在「会话安全」核对版本与生效配置。
+**P29 已完成[可信反向代理](docs/http-access.md#可信反向代理)、[异常认证通知](docs/http-access.md#异常认证通知)、[审计自动归档与保留](docs/http-access.md#自动归档与保留策略)和[安全策略热更新](docs/http-access.md#安全策略热更新)。** 在线管理默认忽略转发头。自动归档默认关闭，可在 Unix 站点启用 `[http.audit_archive]`，按站点生成和轮换 TimescaleDB 审计快照。Unix 站点进程支持 SIGHUP 整版重载，在「会话安全」核对版本与生效配置。
 
-**P28 已完成[认证限流、来源追踪和安全策略配置](docs/http-access.md#认证限流与来源追踪)及[审计归档](docs/http-access.md#审计归档)。** 在线管理默认在 60 秒内累计 5 次认证失败时告警，同一直连 IP 累计 10 次失败后限流至窗口结束。在「会话安全」查看生效策略和告警来源。Unix 主机可用 `iota archive-audit` 导出本站审计，再用 `iota verify-audit` 离线校验。
+**P28 已完成[认证限流、来源追踪和安全策略配置](docs/http-access.md#认证限流与来源追踪)及[审计归档](docs/http-access.md#审计归档)。** 在线管理默认在 60 秒内累计 5 次认证失败时告警，同一直连 IP 累计 10 次失败后限流至窗口结束。在「会话安全」查看生效策略和告警来源。在 Unix 主机用 `iota archive-audit` 从现有 TimescaleDB 只读导出本站审计。`iota verify-audit` 可离线校验新旧 JSONL 版本 1 至 6。
 
-**P27 已完成[令牌有效期、会话管理、异常认证告警](docs/http-access.md#令牌与会话)和[管理员恢复](docs/http-access.md#管理员恢复)。** 在线管理模式默认个人令牌 30 天、会话 8 小时。工作台可撤销单个会话，管理员与审计员可查看认证失败告警。所有管理员都无法登录时，可在 Unix 主机通过 `iota recover-admin` 为已启用的管理员签发新令牌。
+**P27 已完成[令牌有效期、会话管理、异常认证告警](docs/http-access.md#令牌与会话)和[管理员恢复](docs/http-access.md#管理员恢复)。** 在线管理模式默认个人令牌 30 天、会话 8 小时。工作台可撤销单个会话，管理员与审计员可查看认证失败告警。所有管理员都无法登录时，可在 Unix 主机通过 `iota recover-admin` 连接现有 TimescaleDB，为已启用的管理员签发新令牌。
 
 **P26 已完成[在线账号管理、角色热更新和令牌即时撤销](docs/http-access.md#在线账号管理)。** 启用后，管理员可以在工作台管理其他账号，权限变更提交后立即生效，站点重启保留最新授权。
 
@@ -34,7 +34,7 @@ IoTA 是用 Rust 从头开发的本地物联网平台。目标是让自制单片
 
 P22 已完成 SQLite schema 迁移、并发冲突和发布幂等验证。旧 schema 的缺列迁移保留已有数据并支持重复打开，非法或未来版本会在创建应用表前拒绝。草稿更新使用乐观 revision 冲突，两个连接并发发布同一审批只允许一个消费，HTTP 路由重建后的重复发布稳定返回 409。这些是 P22 阶段的本地自动化证据，当时尚未进行生产数据库迁移演练，真实设备和实板写入继续跳过。
 
-P23 已完成隔离的生产数据库迁移演练和回滚验证。`iota-ops::MigrationRehearsal` 只读打开源 SQLite，在独立路径创建一次性备份和迁移副本，拒绝已有输出、规范化别名和 hard link 别名，源指纹与备份指纹来自同一只读快照。成功路径回读 schema 版本、对象数和旧数据，故障注入路径恢复备份并核对恢复完整性。演练不会替换源库、连接 Broker 或发送设备命令。目标生产主机上的实际迁移仍需按运维审批执行。
+P23 曾在隔离副本上验证 SQLite 迁移与回滚。旧文件演练工具已移除。`iota-ops::RecoveryBundle` 仅在内存中校验隔离恢复的元数据。完整数据库备份和恢复由 PostgreSQL/TimescaleDB 运维工具负责。
 
 | 想做什么 | 入口 |
 |---|---|
@@ -49,7 +49,7 @@ P23 已完成隔离的生产数据库迁移演练和回滚验证。`iota-ops::Mi
 | 查看设备适配器 SDK 契约 | [`iota-device`](crates/iota-device/src/lib.rs) 及其[契约测试](crates/iota-device/tests/contract.rs) |
 | 查看 MQTT 适配器契约 | [`iota-mqtt`](crates/iota-mqtt/src/lib.rs)、[MQTT 说明](docs/mqtt-adapter.md) 及其[契约测试](crates/iota-mqtt/tests/contract.rs) |
 | 校验离线助手证据答案与审批契约 | [`iota-assistant`](crates/iota-assistant/src/lib.rs) 及其[契约测试](crates/iota-assistant/tests/validator.rs) |
-| 查看 SQLite 事件存储适配器 | [`iota-storage`](crates/iota-storage/src/lib.rs) 及其[契约测试](crates/iota-storage/tests/sqlite.rs) |
+| 查看 TimescaleDB 事件存储适配器 | [`iota-storage`](crates/iota-storage/src/postgres_store.rs) 及其[契约测试](crates/iota-storage/tests/backend_contract.rs) |
 | 查看本地站点应用服务 | [`iota-site-service`](crates/iota-site-service/src/lib.rs) 及其[契约测试](crates/iota-site-service/tests/service.rs) |
 | 查看 HTTP 工作台与只读查询边界 | [`iota-http`](crates/iota-http/src/lib.rs) 及其[路由测试](crates/iota-http/tests/router.rs) |
 | 验证独立 Linux Agent 和磁盘告警 | [采集进程](crates/iota-linux-agent/src/agent.rs)、[运行参数与阈值](docs/device-protocol.md#linux-agent-ipc)和[进程测试](crates/iota-linux-agent/tests/site.rs) |
@@ -89,7 +89,7 @@ cargo run --locked -q -p iota -- validate-answer examples/stalled.json answer.js
 
 **MQTT 部署**　参见 [Q8B 站点配置](examples/q8b/mqtt/site.toml)、[主题权限](examples/q8b/mqtt/acl)和[板端服务配置](examples/q8b/mqtt/90-mqtt.conf)。设置 `linux_agent.transport = "mqtt"`，绑定本站一个磁盘设备，普通 `mqtt.allowed_devices` 仅列出其他设备。板端通过 `--mqtt-url`、`--agent-id` 和证书参数启用 [MQTT 上报和应用层回执](docs/device-protocol.md#linux-agent-mqtt)。
 
-独立进程 `iota-linux-agent` 默认每 5 秒读取一次根文件系统的可用字节数。低于 1 GiB 触发 `disk_low`，达到 2 GiB 才触发 `disk_recovered`。读取失败记录 `degraded` 并暂停报告。告警先写入 Agent 本地队列，重连后依次补发，站点提交 SQLite 事务后逐条确认。采集进程没有命令执行入口。[站点示例](examples/site.toml)已绑定只读点位 `host-disk/disk_available_bytes`，仍需显式启用 Agent。
+独立进程 `iota-linux-agent` 默认每 5 秒读取一次根文件系统的可用字节数。低于 1 GiB 触发 `disk_low`，达到 2 GiB 才触发 `disk_recovered`。读取失败记录 `degraded` 并暂停报告。告警先写入 Agent 本地队列，重连后依次补发，站点提交 TimescaleDB 事务后逐条确认。采集进程没有命令执行入口。[站点示例](examples/site.toml)已绑定只读点位 `host-disk/disk_available_bytes`，仍需显式启用 Agent。
 
 [离线告警契约](docs/device-protocol.md#离线告警与断线补发)规定队列最多保留 1024 条，满载暂停采样，收到站点入库回执并完成出队后恢复。回执超时默认 5 秒。升级时先更新站点，再更新 Agent。旧版检查点中保存的最后一条告警会自动迁移。
 
@@ -99,7 +99,7 @@ cargo run --locked -q -p iota -- validate-answer examples/stalled.json answer.js
 
 **人工处理**　在告警历史中按处理状态筛选，打开对应记录查看详情。多用户模式由 `operator` 处理，`auditor` 可查阅处理说明和操作审计。单用户模式下，`[http]` 中的 `alert_handle` 默认为 `false`。显式开启后可确认告警、追加处理记录并标记已处理。查看历史说明需要 `audit_read`。这些操作只写站内审计，不改变 Agent 的待发队列。详见[告警处理与审计](docs/device-protocol.md#人工告警处理与审计)。
 
-**升级前请备份站点数据库。** 首次打开旧库将自动迁移到 SQLite schema 17。版本 16 升级时保留所有人工分派并回填交接索引，不补发旧消息，自动排班默认关闭。版本 15 升级时保留事件原期限、待发租约、死信和重试记录，已有事件初始无人分派。版本 14 升级时保留通知尝试次数和租约，按历史记录补算事件期限。[审计归档](docs/http-access.md#审计归档)在有排班历史时使用版本 6，增加排班顺序和交接依据，个人收件箱不导出。校验器兼容版本 1 至 5。版本 13 升级时保留通知队列与重试期限，把已达阈值的历史认证窗口列为待确认事件，不补发历史通知。版本 12 升级后新增空的认证通知队列，历史告警不补发。版本 11 的认证失败窗口保留原计数，缺少的来源归入「其他或未记录来源」。版本 10 的已有令牌在首次在线管理启动时按配置补一次有效期，后续重启不续期。旧程序无法打开升级后的库。回退请使用升级前的备份。
+**生产数据库切换说明。** 生产站点只接受 TimescaleDB/PostgreSQL URL。首次启动在空库中初始化当前 schema、扩展和 hypertable，缺失或不兼容时 fail closed，不会打开或回退到 SQLite。SQLite 历史文件不导入新库。旧文件可在站点外另行封存，当前的归档和恢复命令均不打开 SQLite 文件。`archive-audit` 和 `recover-admin` 要求配置文件显式指定 `site.id` 和唯一的 URL 来源，忽略 `IOTA_CONFIG_*` 覆盖，只校验现有数据库，不初始化或迁移。详见[迁移计划](docs/timescaledb-plan.md)。
 
 在 Unix 主机上可以查看参数并运行独立子进程与站点的集成测试。测试使用临时目录和独立数据库，调整阈值以触发告警。
 
@@ -112,11 +112,12 @@ cargo test --locked -p iota-http --test linux_agent --test alert_handling
 
 [Unix IPC 生命周期与故障码](docs/device-protocol.md#linux-agent-ipc)列出了 [Agent unit](examples/systemd/iota-linux-agent.service) 和[站点 unit](examples/systemd/iota-site.service) 的部署约定。Agent 独占 `/run/iota`，示例使用 `socket_mode = 0o660`。每次连接时检查 socket 类型和权限。站点把健康事件、启动失败、权限异常、连接和断连写入 `site_health_alerts`。每次故障期间同一原因只记录一次，权限修复后自动重试。旧会话、重复或乱序报告和 CRC 异常帧会被拒绝并触发重连。
 
-`/healthz` 是进程存活探针，`/readyz` 只有站点、SQLite、HTTP listener、MQTT 条件、已配置的 Broker listener 和已启用的 Linux Agent 连接条件满足时才返回 200。禁用 Broker 或 Linux Agent 时对应条件视为满足，已配置的 Broker listener 未监听、Linux Agent 未连接或健康告警无法持久化时保持未就绪。Broker listener 就绪只表示端口可接受连接，不代表 MQTT 适配器已经完成认证和订阅。
+`/healthz` 是进程存活探针，`/readyz` 只有站点、TimescaleDB、HTTP listener、MQTT 条件、已配置的 Broker listener 和已启用的 Linux Agent 连接条件满足时才返回 200。禁用 Broker 或 Linux Agent 时对应条件视为满足，已配置的 Broker listener 未监听、Linux Agent 未连接或健康告警无法持久化时保持未就绪。Broker listener 就绪只表示端口可接受连接，不代表 MQTT 适配器已经完成认证和订阅。
 
 ```sh
+export IOTA_TIMESCALE_URL="postgres://iota:secret@127.0.0.1:5432/iota"
 export IOTA_SITE_TOKEN="$(cat /path/to/private-token)"
-cargo run --locked -q -p iota -- serve site.sqlite lab 127.0.0.1:8080
+cargo run --locked -q -p iota -- serve --config examples/site.toml
 ```
 
 ### 如何调整回放
@@ -151,7 +152,21 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-构建后可另行运行[站点工作台浏览器回归测试](crates/iota-http/tests/agent_workbench.py)。测试需要 Python Playwright 和本机 Chrome。它用临时站点、模拟只读点位和 SQLite 验证设备搜索与分页、自动刷新与旧快照保护、窄屏布局、多用户登录、分角色审批发布、跨人交接告警、审计筛选与分页、并发冲突、在线升降权、令牌即时撤销、独立会话、认证失败告警、来源识别、限流倒计时、可信代理与归档配置热更新、策略回读、死信手动重试、事件分级及超时筛选、升级策略与通知、值班交接、时效统计、排班编辑和重试、自动分派、个人消息隔离、交接审计、管理员恢复和重启恢复，模拟满载、接口错误和提交响应丢失。在 Unix 上还会启动独立 Agent，通过调整临时目录的磁盘告警阈值验证断线和恢复，无需真实设备。
+在 Unix 上验收站点进程、归档和管理员恢复时，先在独立、可销毁的 PostgreSQL 测试库的 `public` 中启用 TimescaleDB 扩展，授予测试账号创建 schema 的权限。通过受限环境变量 `IOTA_TIMESCALE_TEST_URL` 提供连接 URL。测试会创建和清理独立 schema、写入样例并注入数据库故障。站点和 Webhook 只监听本机回环地址。不要使用生产连接，也不要把连接串、数据库或临时文件提交到仓库。
+
+运行以下专项测试或上面的工作区测试时，若未设置该变量，依赖真实库的测试会直接返回。即使测试汇总显示 `0 ignored`，也不能据此判断真实库验收通过。
+
+```sh
+: "${IOTA_TIMESCALE_TEST_URL:?请先配置独立的 TimescaleDB 测试库}"
+cargo test --locked -p iota --test admin_recovery --test audit_archive
+cargo test --locked -p iota-storage --test postgres_archive
+cargo test --locked -p iota --test security_process --test linux_agent_process
+cargo test --locked -p iota-site-runtime --test http_users
+cargo test --locked -p iota-site-service --test service --test configuration
+cargo test --locked -p iota-storage --test postgres_auth --test postgres_notifications --test postgres_escalation
+```
+
+构建后可另行运行[站点工作台浏览器回归测试](crates/iota-http/tests/agent_workbench.py)。测试需要 Python Playwright 和本机 Chrome。它用临时站点、模拟只读点位和离线兼容 fixture 验证设备搜索与分页、自动刷新与旧快照保护、窄屏布局、多用户登录、分角色审批发布、跨人交接告警、审计筛选与分页、并发冲突、在线升降权、令牌即时撤销、独立会话、认证失败告警、来源识别、限流倒计时、可信代理与归档配置热更新、策略回读、死信手动重试、事件分级及超时筛选、升级策略与通知、值班交接、时效统计、排班编辑和重试、自动分派、个人消息隔离、交接审计、管理员恢复和重启恢复，模拟满载、接口错误和提交响应丢失。在 Unix 上还会启动独立 Agent，通过调整临时目录的磁盘告警阈值验证断线和恢复，无需真实设备。
 
 ```sh
 python3 crates/iota-http/tests/agent_workbench.py
@@ -161,7 +176,7 @@ T3 的 IoTA 项目在本地目录执行「温控联动演示」「工作区测�
 
 ### 启动站点
 
-在线管理使用[在线账号示例](examples/site-managed.toml)。首次为 alice、bob、chen 分别注入独立的 `IOTA_HTTP_ALICE_TOKEN`、`IOTA_HTTP_BOB_TOKEN`、`IOTA_HTTP_CHEN_TOKEN`。示例中前两人为管理员，可以互相轮换令牌。先备份站点数据库，选择持久文件路径，再启动服务。
+在线管理使用[在线账号示例](examples/site-managed.toml)。首次为 alice、bob、chen 分别注入独立的 `IOTA_HTTP_ALICE_TOKEN`、`IOTA_HTTP_BOB_TOKEN`、`IOTA_HTTP_CHEN_TOKEN`。示例中前两人为管理员，可以互相轮换令牌。先备份已有数据库，通过 `IOTA_TIMESCALE_URL` 指向目标 TimescaleDB，再启动服务。
 
 ```sh
 cargo run --locked -q -p iota -- serve --config examples/site-managed.toml
@@ -192,7 +207,7 @@ cargo run --locked -q -p iota -- serve --config examples/site.toml
 `audit_read` 权限回读丢弃记录。`POST /approvals/{id}/revoke` 只允许撤销
 未消费审批。工作流错误统一返回 `error.code` 和 `error.message`。上述工作流测试使用临时数据库，不执行实板写入。
 
-草稿和审批审计保存在 SQLite 中，进程重启后按站点和 owner 恢复。相同完整草稿或审批记录
+草稿和审批审计保存在 TimescaleDB 中，进程重启后按站点和 owner 恢复。相同完整草稿或审批记录
 重放不会产生第二条业务记录，每次写请求分别计入操作审计，内容变化返回 409。重复撤销和重复发布继续返回 409，避免把已消费
 或已撤销状态误当成成功。
 

@@ -1,4 +1,8 @@
 //! Sampling policy authorization, immutable retries and evidence.
+
+mod common;
+use common::TestDb;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -6,7 +10,7 @@ use axum::{
 };
 use iota_flow_graph::PointCatalog;
 use iota_http::{HealthState, Role, UserDirectory, router_with_users, shared_service};
-use iota_site_service::{SiteService, configuration::AgentTarget};
+use iota_site_service::configuration::AgentTarget;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tower::ServiceExt;
@@ -39,7 +43,10 @@ async fn request(
 
 #[tokio::test]
 async fn configuration_requires_admin_current_generation_and_audits_attempts() {
-    let service = shared_service(SiteService::open_in_memory("lab").unwrap());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(db.service());
     let users = UserDirectory::new(
         "lab",
         vec![

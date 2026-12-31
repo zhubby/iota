@@ -1,4 +1,8 @@
 //! The studio must recompile before saving, and never approve on the editor's behalf.
+
+mod common;
+use common::TestDb;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -6,7 +10,6 @@ use axum::{
 };
 use iota_flow_graph::{PointBinding, PointCatalog, ValueKind};
 use iota_http::{ActorContext, HealthState, router_with_actor, shared_service};
-use iota_site_service::SiteService;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -20,8 +23,8 @@ fn graph() -> Value {
     })
 }
 
-fn router(read: bool, edit: bool) -> Router {
-    let service = SiteService::open_in_memory("lab").unwrap();
+fn router(db: &TestDb, read: bool, edit: bool) -> Router {
+    let service = db.service();
     let actor =
         ActorContext::with_draft_permissions("author", "lab", false, read, edit, false, false)
             .unwrap();
@@ -63,7 +66,10 @@ async fn request(app: &Router, path: &str, body: Value, expected: StatusCode) ->
 
 #[tokio::test]
 async fn studio_checks_revision_binding_and_existing_approval_contract() {
-    let app = router(true, true);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = router(&db, true, true);
     let preview = request(&app, "studio/preview", graph(), StatusCode::OK).await;
     assert_eq!(preview["review"]["writes"], json!([]));
     assert_eq!(preview["review"]["cases"][0]["status"], "alerted:hot");
@@ -103,7 +109,10 @@ async fn studio_checks_revision_binding_and_existing_approval_contract() {
 
 #[tokio::test]
 async fn studio_rejects_untrusted_targets_bad_edges_and_missing_permissions() {
-    let app = router(true, false);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = router(&db, true, false);
     let mut altered = graph();
     altered["edges"][0][1] = json!("alarm.in");
     let result = request(
@@ -139,7 +148,7 @@ async fn studio_rejects_untrusted_targets_bad_edges_and_missing_permissions() {
     )
     .await;
     request(
-        &router(false, false),
+        &router(&db, false, false),
         "studio/preview",
         graph(),
         StatusCode::FORBIDDEN,
@@ -156,7 +165,10 @@ async fn studio_rejects_untrusted_targets_bad_edges_and_missing_permissions() {
 
 #[tokio::test]
 async fn studio_replay_preserves_input_order_and_retains_duplicates_without_side_effects() {
-    let app = router(true, false);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = router(&db, true, false);
     let report = |at_ms: u64, seq: u64| json!({"kind":"report","at_ms":at_ms,"seq":seq,"boot_id":1,"point":"sensor-01/temperature","value":36});
     let mut input = json!({"graph":graph(),"events":[report(0,1),report(5000,1),report(15000,2),report(30000,3)]});
     let result = request(&app, "studio/replay", input.clone(), StatusCode::OK).await;

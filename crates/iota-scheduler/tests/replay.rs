@@ -1,5 +1,8 @@
 //! Deterministic scheduler cursor contract tests.
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
 use iota_flow_graph::{FlowDefinition, PointBinding, PointCatalog, SimulationEvent, ValueKind};
 use iota_scheduler::{
     OnlineScheduler, OnlineSchedulerError, ScheduledEvent, SchedulerError, action_to_command_event,
@@ -144,8 +147,8 @@ fn online_events() -> Vec<ScheduledEvent> {
     ]
 }
 
-fn online_service() -> SiteService {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+fn online_service(db: &common::TestDb) -> SiteService {
+    let mut service = SiteService::open_timescaledb(&db.url, "lab").expect("service");
     service
         .ingest(
             0,
@@ -262,7 +265,10 @@ fn action_bridge_rejects_ambiguous_target_and_expired_deadline() {
 
 #[test]
 fn online_scheduler_atomically_commits_command_and_cursor_without_dispatching() {
-    let mut service = online_service();
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    let mut service = online_service(&db);
     let mut scheduler = OnlineScheduler::new(flow(), catalog(), cursor(0));
     let result = scheduler
         .schedule_once(&mut service, &online_events())
@@ -278,7 +284,10 @@ fn online_scheduler_atomically_commits_command_and_cursor_without_dispatching() 
 
 #[test]
 fn online_scheduler_replay_is_idempotent_after_committed_cursor() {
-    let mut service = online_service();
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    let mut service = online_service(&db);
     let input = online_events();
     let mut scheduler = OnlineScheduler::new(flow(), catalog(), cursor(0));
     scheduler
@@ -293,7 +302,10 @@ fn online_scheduler_replay_is_idempotent_after_committed_cursor() {
 
 #[test]
 fn online_scheduler_rejects_missing_session_before_checkpoint() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    let mut service = SiteService::open_timescaledb(&db.url, "lab").expect("service");
     let input = online_events();
     let mut scheduler = OnlineScheduler::new(flow(), catalog(), cursor(0));
     let result = scheduler.schedule_once(&mut service, &input);
@@ -306,7 +318,10 @@ fn online_scheduler_rejects_missing_session_before_checkpoint() {
 
 #[test]
 fn online_scheduler_uses_device_manifest_revision_for_commands() {
-    let mut service = online_service();
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    let mut service = online_service(&db);
     let mut definition = flow();
     definition.revision = 2;
     let mut run_cursor = cursor(0);

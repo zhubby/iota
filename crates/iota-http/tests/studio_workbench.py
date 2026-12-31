@@ -2,24 +2,21 @@
 import json
 import os
 import secrets
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
-from agent_workbench import expect, login, site, sync_playwright
+from agent_workbench import test_database, expect, login, site, sync_playwright
 
 
 def exercise(browser):
     users = {"alice": (["admin"], secrets.token_hex(32), True)}
-    with TemporaryDirectory() as tmp:
-        db = Path(tmp) / "studio.sqlite"
+    with test_database() as db:
         with site(False, database=db, users=users) as (_, _, conn):
             manifest = {"revision": 1, "points": {"temperature": {
                 "type": "number", "unit": "°C", "access": "r", "min": -40, "max": 125,
             }}}
-            with conn:
+            with conn.transaction():
                 conn.execute(
-                    """INSERT INTO site_events(site_id,event_id,received_at_ms,kind,topic,payload)
-                    VALUES('lab',1,1,'manifest','iota/v1/lab/sensor-01/manifest',?)""",
+                    """INSERT INTO site_events(site_id,event_id,received_at_ms,received_at,kind,topic,payload)
+                    VALUES('lab',1,1,to_timestamp(0.001),'manifest','iota/v1/lab/sensor-01/manifest',%s)""",
                     (json.dumps(manifest).encode(),),
                 )
         with site(False, database=db, users=users) as (url, _, conn):

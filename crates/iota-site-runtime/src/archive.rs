@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use iota_storage::{AlertAction, AuthSource, IncidentSeverity, PolicyAuditEntry};
+use iota_storage::{
+    AlertAction, AuthSource, IncidentSeverity, PolicyAuditEntry, TIMESCALE_SCHEMA_VERSION,
+    TimescaleDbConfig,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -14,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Write one manual snapshot to a new path and return its JSON summary.
 #[cfg(unix)]
-pub fn export(database: &Path, site: &str, output: &Path) -> Result<impl Serialize> {
+pub fn export(database: &TimescaleDbConfig, site: &str, output: &Path) -> Result<impl Serialize> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)?
@@ -25,7 +28,7 @@ pub fn export(database: &Path, site: &str, output: &Path) -> Result<impl Seriali
 
 /// Private snapshot creation requires Unix file permissions.
 #[cfg(not(unix))]
-pub fn export(_: &Path, _: &str, _: &Path) -> Result<impl Serialize> {
+pub fn export(_: &TimescaleDbConfig, _: &str, _: &Path) -> Result<impl Serialize> {
     Err::<Record, _>("archive-audit requires Unix private file permissions".into())
 }
 
@@ -322,12 +325,12 @@ impl Check {
                 && !site_id.trim().is_empty()
                 && matches!(
                     (*version, *automatic, *schema_version),
-                    (1, None, 12..)
-                        | (2, Some(true), 12..)
+                    (1, None, TIMESCALE_SCHEMA_VERSION | 12..)
+                        | (2, Some(true), TIMESCALE_SCHEMA_VERSION | 12..)
                         | (3, None | Some(true), 14..)
                         | (4, None | Some(true), 15..)
-                        | (5, None | Some(true), 16..)
-                        | (6, None | Some(true), 17..)
+                        | (5, None | Some(true), TIMESCALE_SCHEMA_VERSION | 16..)
+                        | (6, None | Some(true), TIMESCALE_SCHEMA_VERSION | 17..)
                 ) =>
             {
                 self.version = *version;
@@ -754,70 +757,59 @@ fn verify_stream(input: File, managed: Option<(&str, u64)>) -> Result<Record> {
 
 #[cfg(unix)]
 fn write_snapshot(
-    db: &Path,
+    db: &TimescaleDbConfig,
     site: &str,
     output: &Path,
     created_at_ms: u64,
     automatic: bool,
 ) -> Result<Record> {
-    use rusqlite::{Connection, OpenFlags};
+    use postgres::{Client, IsolationLevel, NoTls};
     use std::io::{BufWriter, Write};
     use tempfile::NamedTempFile;
 
-    require_regular(db)?;
-    let name = output
-        .file_name()
-        .ok_or("invalid output path")?
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    if ["-wal", "-shm", "-journal"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-        || fs::symlink_metadata(output).is_ok()
-    {
-        return Err("archive requires a new path outside SQLite sidecars".into());
+    if output.file_name().is_none() || fs::symlink_metadata(output).is_ok() {
+        return Err("archive requires a new output file".into());
     }
     let dir = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut conn =
-        Connection::open_with_flags(db.canonicalize()?, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let tx = conn.transaction()?;
-    let schema: i64 = tx.query_row(
-        "SELECT MIN(version) FROM iota_schema HAVING COUNT(*)=1",
-        [],
-        |r| r.get(0),
-    )?;
-    if schema != iota_storage::SCHEMA_VERSION {
-        return Err("archive requires a current site database".into());
-    }
+    let mut conn = Client::connect(db.url(), NoTls)?;
+    let mut tx = conn
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()?;
+    iota_storage::TimescaleDbStore::validate_existing(&mut tx)?;
     // Legacy snapshots already contain the evidence for unhandled authentication
     // windows. Include the security section for all additional evidence,
     // including an escalation before the first manual acknowledgement.
-    let scheduled: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM security_duty_schedules WHERE site_id=?1)",
-        [site],
-        |r| r.get(0),
-    )?;
+    let scheduled: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM security_duty_schedules WHERE site_id=$1)",
+            &[&site],
+        )?
+        .try_get(0)?;
     let security: bool = scheduled
-        || tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM security_policy_audit WHERE site_id=?1
-            UNION ALL SELECT 1 FROM security_incident_audit WHERE site_id=?1
-            UNION ALL SELECT 1 FROM security_incident_assignments WHERE site_id=?1
-            UNION ALL SELECT 1 FROM security_escalation_events WHERE site_id=?1
-            UNION ALL SELECT 1 FROM security_incidents WHERE site_id=?1
+        || tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM security_policy_audit WHERE site_id=$1
+            UNION ALL SELECT 1 FROM security_incident_audit WHERE site_id=$1
+            UNION ALL SELECT 1 FROM security_incident_assignments WHERE site_id=$1
+            UNION ALL SELECT 1 FROM security_escalation_events WHERE site_id=$1
+            UNION ALL SELECT 1 FROM security_incidents WHERE site_id=$1
                 AND (kind!='auth_failure' OR escalated_at_ms IS NOT NULL))",
-            [site],
-            |r| r.get(0),
-        )?;
-    let known: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM account_revisions WHERE site_id=?1
-            UNION ALL SELECT 1 FROM operation_audit WHERE site_id=?1
-            UNION ALL SELECT 1 FROM http_auth_history WHERE site_id=?1)",
-        [site],
-        |r| r.get(0),
-    )?;
+                &[&site],
+            )?
+            .try_get(0)?;
+    let known: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM account_revisions WHERE site_id=$1
+            UNION ALL SELECT 1 FROM operation_audit WHERE site_id=$1
+            UNION ALL SELECT 1 FROM http_auth_history WHERE site_id=$1)",
+            &[&site],
+        )?
+        .try_get(0)?;
     if !known && !security {
         return Err("site has no accounts or audit records".into());
     }
@@ -841,51 +833,52 @@ fn write_snapshot(
             (false, true) => 2,
             (false, false) => 1,
         },
-        schema_version: schema,
+        schema_version: TIMESCALE_SCHEMA_VERSION,
         site_id: site.to_owned(),
         created_at_ms,
         automatic: automatic.then_some(true),
     })?;
     {
-        let mut stmt = tx.prepare(
+        let mut rows = HistoryRows::new(&mut tx, site,
             "SELECT a.id,a.actor_id,a.roles_json,a.action,a.resource,a.recorded_at_ms,r.status_code,r.target
              FROM operation_audit a LEFT JOIN operation_results r ON r.id=a.id
-             WHERE a.site_id=?1 ORDER BY a.id")?;
-        let mut rows = stmt.query([site])?;
-        while let Some(row) = rows.next()? {
+             WHERE a.site_id=$1 ORDER BY a.id")?;
+        while let Some(row) = rows.next(&mut tx)? {
             emit(Record::Operation {
-                id: row.get::<_, i64>(0)?.try_into()?,
-                actor_id: row.get(1)?,
-                roles: serde_json::from_str(&row.get::<_, String>(2)?)
+                id: row.try_get::<_, i64>(0)?.try_into()?,
+                actor_id: row.try_get(1)?,
+                roles: serde_json::from_value(row.try_get(2)?)
                     .map_err(|_| "invalid audit roles")?,
-                action: row.get(3)?,
-                resource: row.get(4)?,
-                recorded_at_ms: row.get::<_, i64>(5)?.try_into()?,
-                status_code: row.get(6)?,
-                target: row.get(7)?,
+                action: row.try_get(3)?,
+                resource: row.try_get(4)?,
+                recorded_at_ms: row.try_get::<_, i64>(5)?.try_into()?,
+                status_code: row
+                    .try_get::<_, Option<i32>>(6)?
+                    .map(u16::try_from)
+                    .transpose()?,
+                target: row.try_get(7)?,
             })?;
         }
     }
     {
-        let mut stmt = tx.prepare(
+        let mut rows = HistoryRows::new(&mut tx, site,
             "SELECT first_at_ms,last_at_ms,failures,window_secs,alert_threshold,sources_json,other_failures
-             FROM http_auth_history WHERE site_id=?1 ORDER BY first_at_ms")?;
-        let mut rows = stmt.query([site])?;
-        while let Some(row) = rows.next()? {
+             FROM http_auth_history WHERE site_id=$1 ORDER BY first_at_ms")?;
+        while let Some(row) = rows.next(&mut tx)? {
             emit(Record::AuthWindow {
-                first_at_ms: row.get::<_, i64>(0)?.try_into()?,
-                last_at_ms: row.get::<_, i64>(1)?.try_into()?,
-                failures: row.get::<_, i64>(2)?.try_into()?,
-                window_secs: row.get::<_, i64>(3)?.try_into()?,
-                alert_threshold: row.get::<_, i64>(4)?.try_into()?,
-                sources: serde_json::from_str(&row.get::<_, String>(5)?)
+                first_at_ms: row.try_get::<_, i64>(0)?.try_into()?,
+                last_at_ms: row.try_get::<_, i64>(1)?.try_into()?,
+                failures: row.try_get::<_, i64>(2)?.try_into()?,
+                window_secs: row.try_get::<_, i64>(3)?.try_into()?,
+                alert_threshold: row.try_get::<_, i64>(4)?.try_into()?,
+                sources: serde_json::from_value(row.try_get(5)?)
                     .map_err(|_| "invalid audit sources")?,
-                other_failures: row.get::<_, i64>(6)?.try_into()?,
+                other_failures: row.try_get::<_, i64>(6)?.try_into()?,
             })?;
         }
     }
     if security {
-        write_security(&tx, site, scheduled, emit)?;
+        write_security(&mut tx, site, scheduled, emit)?;
     }
     tx.commit()?;
     let summary = check.summary()?;
@@ -898,189 +891,218 @@ fn write_snapshot(
     Ok(summary)
 }
 
+// Several ordered result sets must advance independently within one snapshot.
+// Keep one bounded batch per portal even when a site's history is very large.
+#[cfg(unix)]
+struct HistoryRows {
+    portal: postgres::Portal,
+    batch: std::vec::IntoIter<postgres::Row>,
+}
+
+#[cfg(unix)]
+impl HistoryRows {
+    fn new(tx: &mut postgres::Transaction<'_>, site: &str, query: &str) -> Result<Self> {
+        Ok(Self {
+            portal: tx.bind(query, &[&site])?,
+            batch: Vec::new().into_iter(),
+        })
+    }
+
+    fn next(&mut self, tx: &mut postgres::Transaction<'_>) -> Result<Option<postgres::Row>> {
+        if self.batch.len() == 0 {
+            self.batch = tx.query_portal(&self.portal, 128)?.into_iter();
+        }
+        Ok(self.batch.next())
+    }
+}
+
 #[cfg(unix)]
 fn write_security(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &mut postgres::Transaction<'_>,
     site: &str,
     scheduled: bool,
     mut emit: impl FnMut(Record) -> Result<()>,
 ) -> Result<()> {
-    let optional = |row: &rusqlite::Row<'_>, column: usize| -> Result<Option<u64>> {
+    let optional = |row: &postgres::Row, column: usize| -> Result<Option<u64>> {
         Ok(row
-            .get::<_, Option<i64>>(column)?
+            .try_get::<_, Option<i64>>(column)?
             .map(u64::try_from)
             .transpose()?)
     };
-    let mut policies = tx.prepare(
+    let mut rows = HistoryRows::new(
+        tx,
+        site,
         "SELECT id,recorded_at_ms,source,revision,reason,before_json,after_json,changed_json
-         FROM security_policy_audit WHERE site_id=?1 ORDER BY id",
+         FROM security_policy_audit WHERE site_id=$1 ORDER BY id",
     )?;
-    let mut rows = policies.query([site])?;
-    while let Some(row) = rows.next()? {
-        let entry = iota_storage::read_policy_audit(row).map_err(|_| INVALID)?;
+    while let Some(row) = rows.next(tx)? {
+        let entry = iota_storage::read_policy_audit(&row).map_err(|_| INVALID)?;
         emit(Record::PolicyAudit {
             entry: Box::new(entry),
         })?;
     }
 
     if scheduled {
-        let mut schedules = tx.prepare(
+        let mut rows = HistoryRows::new(tx, site,
             "SELECT revision,actor_id,recorded_at_ms,enabled,starts_at_ms,shift_secs,members_json,request_id
-             FROM security_duty_schedules WHERE site_id=?1 ORDER BY revision",
+             FROM security_duty_schedules WHERE site_id=$1 ORDER BY revision",
         )?;
-        let mut rows = schedules.query([site])?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next(tx)? {
             emit(Record::DutySchedule {
-                revision: row.get::<_, i64>(0)?.try_into()?,
-                actor_id: row.get(1)?,
-                recorded_at_ms: row.get::<_, i64>(2)?.try_into()?,
-                enabled: row.get(3)?,
-                starts_at_ms: row.get::<_, i64>(4)?.try_into()?,
-                shift_secs: row.get::<_, i64>(5)?.try_into()?,
-                members: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|_| INVALID)?,
-                request_id: row.get(7)?,
+                revision: row.try_get::<_, i64>(0)?.try_into()?,
+                actor_id: row.try_get(1)?,
+                recorded_at_ms: row.try_get::<_, i64>(2)?.try_into()?,
+                enabled: row.try_get(3)?,
+                starts_at_ms: row.try_get::<_, i64>(4)?.try_into()?,
+                shift_secs: row.try_get::<_, i64>(5)?.try_into()?,
+                members: serde_json::from_value(row.try_get(6)?).map_err(|_| INVALID)?,
+                request_id: row.try_get(7)?,
             })?;
         }
     }
 
     // Merge one ordered cursor per history. Joining every child to every
     // action would produce duplicate rows and unbounded intermediate results.
-    let mut events = tx.prepare(
+    let mut events = HistoryRows::new(
+        tx,
+        site,
         "SELECT incident_id,stage,deadline_ms,severity,delivered_at_ms
-         FROM security_escalation_events WHERE site_id=?1 ORDER BY incident_id,stage",
+         FROM security_escalation_events WHERE site_id=$1 ORDER BY incident_id,stage",
     )?;
-    let mut events = events.query([site])?;
-    let mut event = events.next()?;
-    let mut assignments = tx.prepare(
+    let mut event = events.next(tx)?;
+    let mut assignments = HistoryRows::new(
+        tx,
+        site,
         "SELECT incident_id,revision,actor_id,assignee_id,recorded_at_ms,request_id,
                 reason,schedule_revision,shift_start_ms
-         FROM security_incident_assignments WHERE site_id=?1 ORDER BY incident_id,revision",
+         FROM security_incident_assignments WHERE site_id=$1 ORDER BY incident_id,revision",
     )?;
-    let mut assignments = assignments.query([site])?;
-    let mut assignment = assignments.next()?;
-    let mut letters = tx.prepare(
+    let mut assignment = assignments.next(tx)?;
+    let mut letters = HistoryRows::new(
+        tx,
+        site,
         "SELECT d.id,d.incident_id,d.first_at_ms,d.triggered_at_ms,d.dead_at_ms,d.attempts,
                 d.reason,r.actor_id,r.recorded_at_ms,r.request_id,d.escalation_stage
          FROM notification_dead_letters d LEFT JOIN notification_retries r
            ON r.site_id=d.site_id AND r.dead_letter_id=d.id
-         WHERE d.site_id=?1 ORDER BY d.incident_id,d.id",
+         WHERE d.site_id=$1 ORDER BY d.incident_id,d.id",
     )?;
-    let mut letters = letters.query([site])?;
-    let mut letter = letters.next()?;
-    let mut incidents = tx.prepare(
+    let mut letter = letters.next(tx)?;
+    let mut rows = HistoryRows::new(
+        tx,
+        site,
         "SELECT i.id,i.kind,i.reference,i.first_at_ms,i.last_at_ms,i.occurrences,i.recovered_at_ms,
                 a.revision,a.action,a.actor_id,a.recorded_at_ms,a.request_id,a.note,
                 i.severity,i.ack_due_at_ms,i.escalated_at_ms,i.resolution_due_at_ms,
                 i.resolution_escalated_at_ms,i.opened_at_ms,i.resolution_secs
          FROM security_incidents i LEFT JOIN security_incident_audit a
            ON a.site_id=i.site_id AND a.incident_id=i.id
-         WHERE i.site_id=?1 ORDER BY i.id,a.revision",
+         WHERE i.site_id=$1 ORDER BY i.id,a.revision",
     )?;
-    let mut rows = incidents.query([site])?;
     let mut current = None;
-    while let Some(row) = rows.next()? {
-        let id: u64 = row.get::<_, i64>(0)?.try_into()?;
+    while let Some(row) = rows.next(tx)? {
+        let id: u64 = row.try_get::<_, i64>(0)?.try_into()?;
         if current != Some(id) {
             emit(Record::Incident {
                 id,
-                kind: row.get(1)?,
-                reference: optional(row, 2)?,
-                first_at_ms: row.get::<_, i64>(3)?.try_into()?,
-                last_at_ms: row.get::<_, i64>(4)?.try_into()?,
-                occurrences: row.get::<_, i64>(5)?.try_into()?,
-                recovered_at_ms: optional(row, 6)?,
+                kind: row.try_get(1)?,
+                reference: optional(&row, 2)?,
+                first_at_ms: row.try_get::<_, i64>(3)?.try_into()?,
+                last_at_ms: row.try_get::<_, i64>(4)?.try_into()?,
+                occurrences: row.try_get::<_, i64>(5)?.try_into()?,
+                recovered_at_ms: optional(&row, 6)?,
                 escalation: Some(Escalation {
-                    severity: serde_json::from_value(serde_json::Value::String(row.get(13)?))
+                    severity: serde_json::from_value(serde_json::Value::String(row.try_get(13)?))
                         .map_err(|_| INVALID)?,
-                    ack_due_at_ms: row.get::<_, i64>(14)?.try_into()?,
-                    escalated_at_ms: optional(row, 15)?,
-                    resolution_due_at_ms: optional(row, 16)?,
-                    resolution_escalated_at_ms: optional(row, 17)?,
-                    opened_at_ms: Some(row.get::<_, i64>(18)?.try_into()?),
-                    resolution_secs: Some(row.get::<_, i64>(19)?.try_into()?),
+                    ack_due_at_ms: row.try_get::<_, i64>(14)?.try_into()?,
+                    escalated_at_ms: optional(&row, 15)?,
+                    resolution_due_at_ms: optional(&row, 16)?,
+                    resolution_escalated_at_ms: optional(&row, 17)?,
+                    opened_at_ms: Some(row.try_get::<_, i64>(18)?.try_into()?),
+                    resolution_secs: Some(row.try_get::<_, i64>(19)?.try_into()?),
                 }),
             })?;
-            while let Some(e) = event {
-                if u64::try_from(e.get::<_, i64>(0)?)? != id {
+            while let Some(e) = &event {
+                if u64::try_from(e.try_get::<_, i64>(0)?)? != id {
                     break;
                 }
                 emit(Record::EscalationEvent {
                     incident_id: id,
-                    stage: Stage::parse(&e.get::<_, String>(1)?)?,
-                    deadline_ms: e.get::<_, i64>(2)?.try_into()?,
-                    severity: serde_json::from_value(serde_json::Value::String(e.get(3)?))
+                    stage: Stage::parse(&e.try_get::<_, String>(1)?)?,
+                    deadline_ms: e.try_get::<_, i64>(2)?.try_into()?,
+                    severity: serde_json::from_value(serde_json::Value::String(e.try_get(3)?))
                         .map_err(|_| INVALID)?,
                     delivered_at_ms: optional(e, 4)?,
                 })?;
-                event = events.next()?;
+                event = events.next(tx)?;
             }
-            while let Some(d) = letter {
-                if u64::try_from(d.get::<_, i64>(1)?)? != id {
+            while let Some(d) = &letter {
+                if u64::try_from(d.try_get::<_, i64>(1)?)? != id {
                     break;
                 }
-                let retry = match d.get::<_, Option<String>>(7)? {
+                let retry = match d.try_get::<_, Option<String>>(7)? {
                     Some(actor_id) => Some(Retry {
                         actor_id,
-                        recorded_at_ms: d.get::<_, i64>(8)?.try_into()?,
-                        request_id: d.get(9)?,
+                        recorded_at_ms: d.try_get::<_, i64>(8)?.try_into()?,
+                        request_id: d.try_get(9)?,
                     }),
                     None => None,
                 };
                 emit(Record::DeadLetter {
-                    id: d.get::<_, i64>(0)?.try_into()?,
+                    id: d.try_get::<_, i64>(0)?.try_into()?,
                     incident_id: id,
-                    first_at_ms: d.get::<_, i64>(2)?.try_into()?,
-                    triggered_at_ms: d.get::<_, i64>(3)?.try_into()?,
-                    dead_at_ms: d.get::<_, i64>(4)?.try_into()?,
-                    attempts: d.get::<_, i64>(5)?.try_into()?,
-                    reason: d.get(6)?,
+                    first_at_ms: d.try_get::<_, i64>(2)?.try_into()?,
+                    triggered_at_ms: d.try_get::<_, i64>(3)?.try_into()?,
+                    dead_at_ms: d.try_get::<_, i64>(4)?.try_into()?,
+                    attempts: d.try_get::<_, i64>(5)?.try_into()?,
+                    reason: d.try_get(6)?,
                     retry,
                     escalation_stage: d
-                        .get::<_, Option<String>>(10)?
+                        .try_get::<_, Option<String>>(10)?
                         .as_deref()
                         .map(Stage::parse)
                         .transpose()?,
                 })?;
-                letter = letters.next()?;
+                letter = letters.next(tx)?;
             }
             let mut previous = None;
-            while let Some(a) = assignment {
-                if u64::try_from(a.get::<_, i64>(0)?)? != id {
+            while let Some(a) = &assignment {
+                if u64::try_from(a.try_get::<_, i64>(0)?)? != id {
                     break;
                 }
-                let reason = a.get::<_, String>(6)?;
+                let reason = a.try_get::<_, String>(6)?;
                 if !scheduled && reason != "manual" {
                     return Err(INVALID.into());
                 }
-                let assignee_id: Option<String> = a.get(3)?;
+                let assignee_id: Option<String> = a.try_get(3)?;
                 emit(Record::IncidentAssignment {
                     incident_id: id,
-                    revision: a.get::<_, i64>(1)?.try_into()?,
-                    actor_id: a.get(2)?,
+                    revision: a.try_get::<_, i64>(1)?.try_into()?,
+                    actor_id: a.try_get(2)?,
                     assignee_id: assignee_id.clone(),
-                    recorded_at_ms: a.get::<_, i64>(4)?.try_into()?,
-                    request_id: a.get(5)?,
+                    recorded_at_ms: a.try_get::<_, i64>(4)?.try_into()?,
+                    request_id: a.try_get(5)?,
                     previous_assignee_id: previous,
                     reason: scheduled.then_some(reason),
                     schedule_revision: optional(a, 7)?,
                     shift_start_ms: optional(a, 8)?,
                 })?;
                 previous = if scheduled { assignee_id } else { None };
-                assignment = assignments.next()?;
+                assignment = assignments.next(tx)?;
             }
             current = Some(id);
         }
-        if let Some(revision) = row.get::<_, Option<i64>>(7)? {
-            let action = serde_json::from_value(serde_json::Value::String(row.get(8)?))
+        if let Some(revision) = row.try_get::<_, Option<i64>>(7)? {
+            let action = serde_json::from_value(serde_json::Value::String(row.try_get(8)?))
                 .map_err(|_| INVALID)?;
             emit(Record::IncidentAction {
                 incident_id: id,
                 revision: revision.try_into()?,
                 action,
-                actor_id: row.get(9)?,
-                recorded_at_ms: row.get::<_, i64>(10)?.try_into()?,
-                request_id: row.get(11)?,
-                note: row.get(12)?,
+                actor_id: row.try_get(9)?,
+                recorded_at_ms: row.try_get::<_, i64>(10)?.try_into()?,
+                request_id: row.try_get(11)?,
+                note: row.try_get(12)?,
             })?;
         }
     }
@@ -1148,10 +1170,10 @@ impl ArchivePolicy {
     }
 
     /// Run synchronous maintenance outside the service lock. Returns true if a
-    /// new archive was published and retention completed. Does not prune SQLite.
+    /// new archive was published and retention completed. Leaves the source database intact.
     pub fn run_due(
         &self,
-        database: &Path,
+        database: &TimescaleDbConfig,
         site: &str,
         now_ms: u64,
     ) -> std::result::Result<bool, String> {
@@ -1163,7 +1185,7 @@ impl ArchivePolicy {
     // interval, without repeatedly reading and hashing a large snapshot.
     pub(super) fn maintain(
         &self,
-        database: &Path,
+        database: &TimescaleDbConfig,
         site: &str,
         now_ms: u64,
     ) -> std::result::Result<(bool, Duration), String> {
@@ -1211,10 +1233,14 @@ fn verified_snapshot(path: &Path, site: &str, instant: u64) -> Option<(u64, u64)
 
 #[cfg(unix)]
 impl ArchivePolicy {
-    fn rotate(&self, database: &Path, site: &str, now_ms: u64) -> Result<(bool, Duration)> {
+    fn rotate(
+        &self,
+        database: &TimescaleDbConfig,
+        site: &str,
+        now_ms: u64,
+    ) -> Result<(bool, Duration)> {
         use std::os::unix::fs::DirBuilderExt;
 
-        require_regular(database)?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -1249,7 +1275,7 @@ impl ArchivePolicy {
 
     fn rotate_locked(
         &self,
-        database: &Path,
+        database: &TimescaleDbConfig,
         site: &str,
         now_ms: u64,
         lock: &File,

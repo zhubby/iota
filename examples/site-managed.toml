@@ -3,7 +3,7 @@
 # 先确认两名管理员都可登录，再分别为对方轮换令牌。
 [site]
 id = "lab"
-database_path = "site-managed.sqlite"
+database_url_env = "IOTA_TIMESCALE_URL"
 
 [http]
 bind = "127.0.0.1:8080"
@@ -19,7 +19,7 @@ run_published = false
 # 在「会话安全」核对启动和热更新审计、通知队列、归档故障及恢复时间。
 # admin 或同时具备 auditor、operator 的值班账号可以确认、记录和处理安全事件。
 # 自动排班默认关闭。管理员在「会话安全」编辑排班，或参考 examples/duty-schedule.json
-# 向 /api/v1/sites/lab/security/duty-schedule 提交。排班保存在本站 SQLite。
+# 向 /api/v1/sites/lab/security/duty-schedule 提交。排班保存在本站 TimescaleDB。
 # 个人通知在「我的通知」查看，无需启用下方 Webhook。
 # 热更新范围和失败回退见 docs/http-access.md。未配置代理时按直连 IP 统计。
 [http.security]
@@ -35,7 +35,8 @@ warning_ack_secs = 900
 resolution_secs = 3600
 notify = false
 
-# 可选，Unix 自动全量归档。只轮换本站校验通过的自动归档，不清理源库。
+# 自动归档默认关闭。Unix 上取消以下五行注释即可启用，每天导出本站 TimescaleDB 审计快照。
+# 使用站点进程可写的私有目录。轮换只清理本站已校验的自动快照，数据库备份需另行安排。
 # [http.audit_archive]
 # directory = "/var/lib/iota-private/audit"
 # interval_secs = 86400

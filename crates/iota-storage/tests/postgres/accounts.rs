@@ -1,10 +1,8 @@
-//! Durable authorization and credential lifecycle across SQLite connections.
+//! Durable authorization and credential lifecycle across PostgreSQL connections.
 
-use super::{schema_objects, temporary_path};
-use iota_storage::{AccountRecord, SqliteSiteStore, StorageError};
-use rusqlite::Connection;
+use crate::{common, faults};
+use iota_storage::{AccountRecord, PostgresSiteStore, StorageError};
 use std::{
-    fs,
     sync::{Arc, Barrier},
     thread,
 };
@@ -32,53 +30,12 @@ fn conflict(result: Result<(), StorageError>) {
 }
 
 #[test]
-fn v9_migration_and_failed_upgrade_preserve_prior_operations() {
-    let path = temporary_path();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TABLE iota_schema(version INTEGER NOT NULL);
-         INSERT INTO iota_schema VALUES(9);
-         CREATE TABLE operation_audit (
-             id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0), site_id TEXT NOT NULL,
-             actor_id TEXT NOT NULL, roles_json TEXT NOT NULL, action TEXT NOT NULL,
-             resource TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL);
-         INSERT INTO operation_audit VALUES(1,'lab','before','[]','alert.handle','/alerts',42);
-         CREATE TRIGGER fail_upgrade BEFORE UPDATE ON iota_schema
-         BEGIN SELECT RAISE(IGNORE); END;",
-    )
-    .unwrap();
-    let version = || {
-        db.query_row("SELECT version FROM iota_schema", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap()
-    };
-    let before = schema_objects(&db);
-    assert!(SqliteSiteStore::open(&path).is_err());
-    assert_eq!(version(), 9);
-    assert_eq!(schema_objects(&db), before);
-    db.execute_batch("DROP TRIGGER fail_upgrade").unwrap();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    assert_eq!(version(), iota_storage::SCHEMA_VERSION);
-    assert!(store.accounts("lab").unwrap().is_empty());
-    let prior = store.operations("lab", None, None, 10).unwrap();
-    assert_eq!(prior.items[0].start.actor_id, "before");
-    store.initialize_accounts("lab", &[admin()]).unwrap();
-    drop(store);
-    let reopened = SqliteSiteStore::open(&path).unwrap();
-    assert_eq!(prior, reopened.operations("lab", None, None, 10).unwrap());
-    assert!(reopened.accounts("lab").unwrap() == [admin()]);
-    drop(reopened);
-    // A lost account table must not turn an upgraded database into a new directory.
-    db.execute_batch("DROP TABLE account_revisions").unwrap();
-    assert!(SqliteSiteStore::open(&path).is_err());
-    drop(db);
-    fs::remove_file(path).unwrap();
-}
-
-#[test]
 fn bootstrap_is_atomic_rejects_invalid_records_and_never_replaces_identities() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let guest = account("guest", "viewer", 2);
     let mut disabled = account("backup", "admin", 3);
     disabled.enabled = false;
@@ -122,7 +79,11 @@ fn bootstrap_is_atomic_rejects_invalid_records_and_never_replaces_identities() {
 
 #[test]
 fn operator_and_last_admin_checks_use_the_current_committed_revision() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let guest = account("guest", "viewer", 2);
     let mut revoked = account("former", "admin", 3);
     revoked.token_hash = None;
@@ -184,8 +145,11 @@ fn operator_and_last_admin_checks_use_the_current_committed_revision() {
 
 #[test]
 fn revoked_rotated_and_disabled_credentials_cannot_be_reassigned_after_reopen() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let mut guest = account("guest", "operator", 2);
     store
         .initialize_accounts("lab", &[admin(), guest.clone()])
@@ -210,7 +174,7 @@ fn revoked_rotated_and_disabled_credentials_cannot_be_reassigned_after_reopen() 
         }
     }
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     assert!(store.accounts("lab").unwrap() == [guest.clone(), admin()]);
     guest.enabled = true;
     guest.revision += 1;
@@ -239,33 +203,32 @@ fn revoked_rotated_and_disabled_credentials_cannot_be_reassigned_after_reopen() 
     assert!(store.account_by_token("lab", &[5; 32]).unwrap().as_ref() == Some(&guest));
     assert!(store.account_by_token("lab", &[4; 32]).unwrap().is_none());
     assert!(store.accounts("lab").unwrap() == [guest, admin()]);
-    let db = Connection::open(&path).unwrap();
+    let mut db = fixture.client();
     let matching = db
-        .query_row(
+        .query_one(
             "SELECT COUNT(*) FROM account_revisions WHERE actor_id='guest' AND operator_id='root'
-         AND ((revision=5 AND recorded_at_ms=72 AND enabled=0 AND token_hash IS NULL
+         AND ((revision=5 AND recorded_at_ms=72 AND enabled=false AND token_hash IS NULL
                AND action='account.disable' AND roles_json='[\"operator\"]')
-           OR (revision=7 AND recorded_at_ms=40 AND enabled=1 AND token_hash IS NOT NULL
+           OR (revision=7 AND recorded_at_ms=40 AND enabled=true AND token_hash IS NOT NULL
                AND action='account.roles' AND roles_json='[\"viewer\"]'))",
-            [],
-            |r| r.get::<_, i64>(0),
+            &[],
         )
-        .unwrap();
+        .unwrap()
+        .get::<_, i64>(0);
     assert_eq!(matching, 2);
-    drop(store);
-    drop(db);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn rejected_or_suppressed_writes_leave_no_partial_directory_or_history() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let guest = account("guest", "viewer", 2);
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER deny_guest BEFORE INSERT ON account_revisions
-         WHEN NEW.actor_id = 'guest' BEGIN SELECT RAISE(IGNORE); END;",
+    let mut db = faults::client(&fixture);
+    db.batch_execute(
+        "CREATE TRIGGER deny_guest BEFORE INSERT ON account_revisions FOR EACH ROW WHEN (NEW.actor_id = 'guest') EXECUTE FUNCTION skip_write();",
     )
     .unwrap();
     assert!(
@@ -282,32 +245,33 @@ fn rejected_or_suppressed_writes_leave_no_partial_directory_or_history() {
     );
     for sql in [
         "DELETE FROM account_revisions",
-        "UPDATE account_revisions SET enabled=1",
-        "REPLACE INTO account_revisions SELECT * FROM account_revisions",
+        "UPDATE account_revisions SET enabled=true",
+        "INSERT INTO account_revisions SELECT * FROM account_revisions",
     ] {
-        assert!(db.execute(sql, []).is_err(), "{sql}");
+        assert!(db.execute(sql, &[]).is_err(), "{sql}");
     }
-    db.execute_batch("DROP TRIGGER deny_guest").unwrap();
+    db.batch_execute("DROP TRIGGER deny_guest ON account_revisions")
+        .unwrap();
     assert!(store.accounts("lab").unwrap() == [admin()]);
     store
         .change_account("lab", &guest, "root", 1, "account.create", 1)
         .unwrap();
-    drop(store);
-    drop(db);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn competing_connections_cannot_commit_the_same_target_revision() {
-    let path = temporary_path();
-    let mut observer = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut observer = PostgresSiteStore::from_client(fixture.client());
     let guest = account("guest", "viewer", 2);
     observer
         .initialize_accounts("lab", &[admin(), guest.clone()])
         .unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let workers = [3, 4].map(|token| {
-        let mut store = SqliteSiteStore::open(&path).unwrap();
+        let mut store = PostgresSiteStore::from_client(fixture.client());
         let barrier = barrier.clone();
         let next = AccountRecord {
             revision: 2,
@@ -329,43 +293,31 @@ fn competing_connections_cannot_commit_the_same_target_revision() {
         .collect();
     assert_eq!(winners.len(), 1);
     assert!(observer.accounts("lab").unwrap() == [winners.pop().unwrap(), admin()]);
-    drop(observer);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn v10_deadlines_migrate_atomically_and_are_assigned_only_once() {
-    let path = temporary_path();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(r#"
-        CREATE TABLE iota_schema(version INTEGER NOT NULL);
-        INSERT INTO iota_schema VALUES(10);
-        CREATE TABLE account_revisions(site_id TEXT,actor_id TEXT,revision INTEGER,roles_json TEXT,
-            enabled INTEGER,token_hash BLOB,action TEXT,operator_id TEXT,recorded_at_ms INTEGER,
-            PRIMARY KEY(site_id,actor_id,revision));
-        INSERT INTO account_revisions VALUES
-            ('lab','root',1,'["admin"]',1,zeroblob(32),'account.bootstrap',NULL,NULL),
-            ('lab','old',1,'["viewer"]',1,randomblob(32),'account.bootstrap',NULL,NULL),
-            ('lab','old',2,'["viewer"]',1,NULL,'account.revoke','root',1);
-        CREATE TRIGGER block_version BEFORE UPDATE ON iota_schema BEGIN SELECT RAISE(IGNORE); END;"#).unwrap();
-    let before = schema_objects(&db);
-    assert!(SqliteSiteStore::open_for_recovery(&path).is_err());
-    assert!(SqliteSiteStore::open(&path).is_err());
-    assert_eq!(schema_objects(&db), before);
-    let version = || {
-        db.query_row("SELECT version FROM iota_schema", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap()
+fn token_deadlines_are_assigned_only_once_across_reopen() {
+    let Some(fixture) = common::TestDb::new() else {
+        return;
     };
-    assert_eq!(version(), 10);
-    db.execute_batch("DROP TRIGGER block_version").unwrap();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    assert_eq!(version(), iota_storage::SCHEMA_VERSION);
-    assert!(!store.account("lab", "root").unwrap().unwrap().active_at(0));
+    fixture.init();
+    let mut db = fixture.client();
+    db.batch_execute(r#"
+        INSERT INTO account_revisions VALUES
+            ('lab','root',1,'["admin"]',true,decode(repeat('00',32),'hex'),'account.bootstrap',NULL,NULL),
+            ('lab','old',1,'["viewer"]',true,decode(repeat('01',32),'hex'),'account.bootstrap',NULL,NULL),
+            ('lab','old',2,'["viewer"]',true,NULL,'account.revoke','root',1);
+        INSERT INTO account_token_deadlines(site_id, token_hash)
+            SELECT site_id,token_hash FROM account_revisions WHERE token_hash IS NOT NULL;"#).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
+    // Credentials with no expiry cannot authenticate before initialization.
+    assert!(matches!(
+        store.account("lab", "root"),
+        Err(StorageError::AccountConflict)
+    ));
     store.ensure_token_expiry("lab", 100).unwrap();
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     store.ensure_token_expiry("lab", 200).unwrap();
     let root = store.account("lab", "root").unwrap().unwrap();
     assert!(root.active_at(99));
@@ -376,19 +328,19 @@ fn v10_deadlines_migrate_atomically_and_are_assigned_only_once() {
     for sql in [
         "UPDATE account_token_deadlines SET expires_at_ms=300",
         "DELETE FROM account_token_deadlines",
-        "REPLACE INTO account_token_deadlines VALUES('lab',zeroblob(32),300)",
+        "INSERT INTO account_token_deadlines VALUES('lab',decode(repeat('00',32),'hex'),300)",
     ] {
-        assert!(db.execute(sql, []).is_err());
+        assert!(db.execute(sql, &[]).is_err());
     }
-    drop(store);
-    drop(db);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn sessions_obey_account_deadlines_scope_and_revocation_across_reopen() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let mut guest = account("guest", "viewer", 2);
     store
         .initialize_accounts("lab", &[admin(), guest.clone()])
@@ -438,7 +390,7 @@ fn sessions_obey_account_deadlines_scope_and_revocation_across_reopen() {
         .change_account("lab", &guest, "root", 1, "account.roles", 21)
         .unwrap();
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let (info, current) = store
         .session_by_token("lab", &[3; 32], 99)
         .unwrap()
@@ -476,22 +428,22 @@ fn sessions_obey_account_deadlines_scope_and_revocation_across_reopen() {
         ..account("new", "viewer", 6)
     };
     conflict(store.change_account("lab", &new_user, "root", 1, "account.create", 10_000));
-    conflict(store.recover_admin("lab", "root", 2, [7; 32], 20_000, 10_000));
-    drop(store);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn failed_auth_windows_have_a_half_open_boundary_and_bounded_site_history() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     for time in 1..=4 {
         store.record_auth_failure("lab", time).unwrap();
     }
     store.record_auth_failure("other", 5).unwrap();
     assert!(store.auth_alerts("lab").unwrap().is_empty());
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     store.record_auth_failure("lab", 60_000).unwrap();
     store.record_auth_failure("lab", 60_001).unwrap();
     let first = store.auth_alerts("lab").unwrap();
@@ -507,6 +459,4 @@ fn failed_auth_windows_have_a_half_open_boundary_and_bounded_site_history() {
             .unwrap();
     }
     assert!(store.auth_alerts("lab").unwrap().is_empty());
-    drop(store);
-    fs::remove_file(path).unwrap();
 }

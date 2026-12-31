@@ -1,4 +1,4 @@
-// Keep SQLite's 64-bit IDs intact for pagination and correlation with operation logs.
+// Keep PostgreSQL's 64-bit IDs intact for pagination and correlation with operation logs.
 const identifiers = new Set(['id', 'incident_id', 'next_before_id', 'reference'])
 
 export function parsedPage<T = unknown>(raw: string): T {

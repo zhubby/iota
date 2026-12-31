@@ -1,5 +1,6 @@
 //! Historical reads never enter the live scheduler.
 use super::{ServiceError, SiteService};
+use iota_storage::SiteStore;
 use iota_storage::telemetry::{History, HistoryQuery};
 impl SiteService {
     /// Query accepted samples in a half-open receipt-time interval.

@@ -1,5 +1,8 @@
 //! Human handling of persisted Linux Agent alerts is independent of IPC receipts.
 
+mod common;
+use common::TestDb;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -22,8 +25,8 @@ const AUDIT: &str =
 const QUEUE: &str = "/api/v1/sites/lab/linux-agent/queue";
 const TOKEN: &str = "test-operator";
 
-fn fixture() -> SiteService {
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+fn fixture(db: &TestDb) -> SiteService {
+    let mut service = db.service();
     for (agent, code, at) in [
         ("b", "disk_low", 20),
         ("a", "disk_low", 20),
@@ -120,7 +123,10 @@ async fn post(app: &Router, data: &Value, expected: Status) -> Value {
 
 #[tokio::test]
 async fn audit_preserves_original_acknowledgement_after_notes_resolution_and_retries() {
-    let service = shared_service(fixture());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(fixture(&db));
     let health = HealthState::new();
     health.configure_linux_agent("lab", "a");
     health.set_linux_agent_ready(true);
@@ -206,7 +212,10 @@ async fn audit_preserves_original_acknowledgement_after_notes_resolution_and_ret
 
 #[tokio::test]
 async fn status_filter_precedes_pagination_and_never_exposes_audit_notes() {
-    let service = shared_service(fixture());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(fixture(&db));
     let health = HealthState::new();
     let operator = app(&service, &health, "operator", true, true);
     let monitor = app(&service, &health, "viewer", false, false);
@@ -267,11 +276,15 @@ async fn status_filter_precedes_pagination_and_never_exposes_audit_notes() {
 
 #[tokio::test]
 async fn alert_permissions_are_independent_and_checked_before_input_validation() {
-    let service = shared_service(fixture());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(fixture(&db));
     let health = HealthState::new();
     let handler = app(&service, &health, "handler", true, false);
     let auditor = app(&service, &health, "auditor", false, true);
-    let legacy = router(fixture(), TOKEN).unwrap();
+    let legacy_db = TestDb::new_async().await.unwrap();
+    let legacy = router(fixture(&legacy_db), TOKEN).unwrap();
     let ack = change("acknowledge", 0, "ack", "值班记录");
     for reader in [&legacy, &auditor] {
         post(reader, &ack, Status::FORBIDDEN).await;
@@ -309,7 +322,10 @@ async fn alert_permissions_are_independent_and_checked_before_input_validation()
 
 #[tokio::test]
 async fn conflicting_retries_invalid_transitions_and_stale_writers_leave_no_audit_rows() {
-    let service = shared_service(fixture());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(fixture(&db));
     let health = HealthState::new();
     let operator = app(&service, &health, "alice", true, true);
     let other = app(&service, &health, "bob", true, true);
@@ -344,7 +360,10 @@ async fn conflicting_retries_invalid_transitions_and_stale_writers_leave_no_audi
 
 #[tokio::test]
 async fn actions_and_audit_enforce_both_site_boundaries_and_method_direction() {
-    let service = shared_service(fixture());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(fixture(&db));
     let mut actor = ActorContext::administrator("foreign", "other").unwrap();
     assert!(!actor.alert_handle);
     actor.alert_handle = true;
@@ -385,7 +404,10 @@ async fn actions_and_audit_enforce_both_site_boundaries_and_method_direction() {
 
 #[tokio::test]
 async fn invalid_or_spoofed_actions_cannot_enter_the_audit() {
-    let service = shared_service(fixture());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(fixture(&db));
     let operator = app(&service, &HealthState::new(), "operator", true, true);
     let ack = change("acknowledge", 0, "ack", "");
     for (field, value) in [
@@ -461,8 +483,11 @@ async fn invalid_or_spoofed_actions_cannot_enter_the_audit() {
 }
 
 #[tokio::test]
-async fn handling_retains_full_sqlite_timestamps_and_literal_alert_codes() {
-    let mut site = SiteService::open_in_memory("lab").unwrap();
+async fn handling_retains_full_i64_timestamps_and_literal_alert_codes() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut site = db.service();
     let latest = i64::MAX as u64;
     for at in [latest - 1, latest] {
         site.record_linux_agent_status("a", "a+b&c", at).unwrap();

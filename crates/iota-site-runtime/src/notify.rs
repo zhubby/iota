@@ -1,11 +1,10 @@
 //! Opt-in authentication and escalation alerts. HTTP runs outside the service lock and all
-//! SQLite transactions. Pending events are bound to one canonical endpoint.
+//! durable-store transactions. Pending events are bound to one canonical endpoint.
 
-use std::{env, fmt, net::IpAddr, path::Path, time::Duration};
+use std::{env, fmt, net::IpAddr, time::Duration};
 
-use iota_storage::{
-    AuthNotification, DEFAULT_NOTIFICATION_ATTEMPTS, MAX_NOTIFICATION_ATTEMPTS, SqliteSiteStore,
-};
+use iota_http::SharedSiteService;
+use iota_storage::{AuthNotification, DEFAULT_NOTIFICATION_ATTEMPTS, MAX_NOTIFICATION_ATTEMPTS};
 use reqwest::{Client, Url, redirect};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -231,35 +230,36 @@ impl Notifier {
     /// All errors are sanitized. Cancellation leaves an expiring lease.
     pub async fn deliver_due(
         &self,
-        database: &Path,
-        site: &str,
+        shared: SharedSiteService,
         now_ms: u64,
     ) -> Result<bool, String> {
-        let path = database.to_owned();
-        let site = site.to_owned();
         let destination = self.destination.clone();
         let limit = self.max_attempts;
-        // Keep the connection (but no transaction) until settlement, so that a
-        // replaced database file cannot receive an acknowledgement for another.
+        let claim_shared = shared.clone();
         let job = tokio::task::spawn_blocking(move || {
-            let store = SqliteSiteStore::open_for_recovery(path)?;
-            store
-                .claim_auth_notification_with_limit(&site, &destination, now_ms, limit)
-                .map(|job| job.map(|job| (store, job)))
+            let mut service = claim_shared.lock().map_err(|_| STORE_ERROR)?;
+            service
+                .claim_auth_notification(&destination, now_ms, limit)
+                .map_err(|_| STORE_ERROR)
         })
         .await
         .map_err(|_| STORE_ERROR)?
         .map_err(|_| STORE_ERROR)?;
-        let Some((store, job)) = job else {
+        let Some(job) = job else {
             return Ok(false);
         };
         let final_attempt = job.is_final_attempt();
         let escalation = job.escalation().is_some();
         let delivered = self.send(&job).await;
-        tokio::task::spawn_blocking(move || store.finish_auth_notification(job, delivered))
-            .await
-            .map_err(|_| STORE_ERROR)?
-            .map_err(|_| STORE_ERROR)?;
+        tokio::task::spawn_blocking(move || {
+            let mut service = shared.lock().map_err(|_| STORE_ERROR)?;
+            service
+                .finish_auth_notification(job, delivered)
+                .map_err(|_| STORE_ERROR)
+        })
+        .await
+        .map_err(|_| STORE_ERROR)?
+        .map_err(|_| STORE_ERROR)?;
         if !delivered && escalation {
             return Err(if final_attempt {
                 "escalation notification moved to dead letters"

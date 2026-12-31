@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use iota_site_runtime::load_config_with_environment;
+use iota_site_runtime::load_timescaledb_config_with_environment;
 
 const AGENT_UNIT: &str = include_str!("../../../examples/systemd/iota-linux-agent.service");
 const SITE_UNIT: &str = include_str!("../../../examples/systemd/iota-site.service");
@@ -68,8 +68,8 @@ fn services_restart_on_failure_and_limit_writable_paths_to_managed_directories()
 #[test]
 fn agent_owns_the_socket_directory_and_site_keeps_private_persistent_state() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/site.toml");
-    let config =
-        load_config_with_environment(path, Some(config::Map::new())).expect("site example");
+    let config = load_timescaledb_config_with_environment(path, Some(config::Map::new()))
+        .expect("site example");
     let agent = section(AGENT_UNIT, "[Service]");
     assert_eq!(agent["User"], "iota-agent");
     assert_eq!(agent["RuntimeDirectory"], "iota");
@@ -113,9 +113,12 @@ fn agent_owns_the_socket_directory_and_site_keeps_private_persistent_state() {
     assert_eq!(site["StateDirectory"], "iota");
     assert_eq!(site["StateDirectoryMode"], "0700");
     assert_eq!(site["WorkingDirectory"], "/var/lib/iota");
+    // The unit loads the TimescaleDB URL exclusively from the environment.
+    assert!(config.site.database_url.is_none());
+    assert!(config.site.database_url_file.is_none());
     assert_eq!(
-        Path::new(site["WorkingDirectory"]).join(config.site.database_path),
-        Path::new("/var/lib/iota/site.sqlite")
+        config.site.database_url_env.as_deref(),
+        Some("IOTA_TIMESCALE_URL")
     );
     assert_eq!(
         site["ExecStart"],

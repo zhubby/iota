@@ -426,7 +426,7 @@ impl OnlineScheduler {
     }
 
     /// Commits a previously prepared plan and optional run evidence in one
-    /// SQLite transaction, then advances this scheduler's in-memory cursor.
+    /// PostgreSQL transaction, then advances this scheduler's in-memory cursor.
     pub fn commit_plan(
         &mut self,
         service: &mut SiteService,

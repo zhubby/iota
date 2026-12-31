@@ -5,12 +5,12 @@ import hashlib
 import http.client
 import io
 import json
-import sqlite3
+import os
+import secrets
 import ssl
-import tempfile
 import threading
 import unittest
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 import notifier
@@ -41,19 +41,28 @@ KEY = hashlib.sha256(BODY).hexdigest()
 
 
 @contextlib.contextmanager
-def local(path, send):
-    db = sqlite3.connect(path, check_same_thread=False)
-    try:
-        with notifier.Relay(0, TOKEN, db, send) as server:
-            thread = threading.Thread(target=server.serve_forever, args=(0.02,))
-            thread.start()
-            try:
-                yield server.server_address
-            finally:
-                server.shutdown()
-                thread.join()
-    finally:
-        db.close()
+def database():
+    url = os.environ["IOTA_TIMESCALE_TEST_URL"]
+    schema = "iota_test_notifier_" + secrets.token_hex(12)
+    with notifier.connect(url) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        try:
+            separator = "&" if "?" in url else "?"
+            yield f"{url}{separator}options=-csearch_path%3D{schema},public"
+        finally:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@contextlib.contextmanager
+def local(url, send):
+    with notifier.Relay(0, TOKEN, url, send) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            yield server.server_address
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def post(address, body=BODY, token=TOKEN, key=None, path="/metrics", extra=None):
@@ -76,8 +85,7 @@ class RelayTests(unittest.TestCase):
     def test_retries_and_restart_receipt_is_persistent(self):
         send = Mock(side_effect=[False, TimeoutError("redact-me"), True])
         log = io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(log):
-            db = Path(tmp) / "delivery.sqlite"
+        with database() as db, contextlib.redirect_stderr(log):
             with local(db, send) as address:
                 self.assertEqual(address[0], "127.0.0.1")
                 for expected in (502, 503, 204, 204):
@@ -85,8 +93,9 @@ class RelayTests(unittest.TestCase):
             with local(db, send) as address:
                 self.assertEqual(post(address), 204)
             self.assertEqual(send.call_count, 3)
-            self.assertNotIn(b"q8b-disk", db.read_bytes())
-            self.assertNotIn(TOKEN.encode(), db.read_bytes())
+            with notifier.connect(db) as conn:
+                rows = conn.execute("SELECT * FROM metric_delivery_receipts").fetchall()
+                self.assertEqual(rows, [(KEY,)])
         self.assertNotIn("redact-me", log.getvalue())
         self.assertNotIn(TOKEN, log.getvalue())
         self.assertIn("root-full", send.call_args.args[0])
@@ -94,7 +103,7 @@ class RelayTests(unittest.TestCase):
 
     def test_bad_auth_wrong_key_or_invalid_event_never_contacts_destination(self):
         send = Mock(return_value=True)
-        with local(":memory:", send) as address:
+        with database() as db, local(db, send) as address:
             self.assertEqual(post(address, token="no"), 401)
             self.assertEqual(post(address, key=""), 400)
             self.assertEqual(post(address, key="0" * 64), 400)
@@ -128,11 +137,17 @@ class RelayTests(unittest.TestCase):
         self.assertIn("00:00:13 UTC", text)
         self.assertNotIn("hidden", text)
 
+    def test_two_relays_share_a_single_receipt(self):
+        send = Mock(return_value=True)
+        with database() as db, local(db, send) as one, local(db, send) as two:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(list(pool.map(post, [one, two])), [204, 204])
+            send.assert_called_once()
+
     def test_fail_closed_setup(self):
-        with contextlib.closing(sqlite3.connect(":memory:")) as db:
-            for token in ("", "x", TOKEN + "\n"):
-                with self.assertRaises(ValueError):
-                    notifier.Relay(0, token, db, Mock())
+        for token in ("", "x", TOKEN + "\n"):
+            with self.assertRaises(ValueError):
+                notifier.Relay(0, token, "", Mock())
         for url in (
             "http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=dummy",
             "https://qyapi.weixin.qq.com.other.invalid/cgi-bin/webhook/send?key=dummy",

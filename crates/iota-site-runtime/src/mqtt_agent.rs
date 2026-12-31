@@ -1,5 +1,5 @@
 //! Dedicated, read-only MQTT subscriptions for one Linux Agent.
-//! The site confirms a queue head only after the SQLite transaction commits.
+//! The site confirms a queue head only after the durable transaction commits.
 
 use std::{
     collections::HashMap,
@@ -446,6 +446,7 @@ fn queue_status(payload: &[u8], at: u64) -> Option<LinuxAgentQueueStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::TestDb;
     use crate::{LinuxAgentMode, load_config_with_environment};
     use iota_device::{LINUX_AGENT_ALERT_CAPACITY, LinuxAgentBinding, LinuxAgentHealth};
     use iota_http::shared_service;
@@ -455,6 +456,7 @@ mod tests {
 
     fn config() -> SiteConfig {
         let mut config = SiteConfig::default();
+        config.site.database_url_env = Some("IOTA_TIMESCALE_TEST_URL".into());
         config.mqtt.enabled = true;
         config.mqtt.allowed_devices = vec!["q8b-thermal".into()];
         config.linux_agent.enabled = true;
@@ -511,7 +513,8 @@ mod tests {
         assert!(cfg.linux_agent.remote_configuration);
         assert_eq!(cfg.linux_agent.bindings[0].points.len(), 17);
         assert!(!SiteConfig::default().linux_agent.remote_configuration);
-        let service = shared_service(SiteService::open_in_memory("lab").unwrap());
+        let Some(db) = TestDb::new() else { return };
+        let service = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
         let target = AgentTarget {
             site_id: "lab".into(),
             device_id: "q8b-disk".into(),
@@ -579,6 +582,8 @@ mod tests {
         std::fs::write(
             &path,
             r#"
+            [site]
+            database_url_env = "IOTA_TIMESCALE_TEST_URL"
             [mqtt]
             enabled = true
             allowed_devices = ["q8b-thermal"]
@@ -621,12 +626,18 @@ mod tests {
 
     #[test]
     fn receipt_requires_a_valid_current_queue_head_and_a_committed_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("site.sqlite");
-        let service = shared_service(SiteService::open(&path, "lab").unwrap());
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let count = || {
-            db.query_row("SELECT count(*) FROM site_health_alerts WHERE agent_id='q8b' AND code='disk_low' AND occurred_at_ms=100", [], |r| r.get::<_,i64>(0)).unwrap()
+        let Some(db) = TestDb::new() else { return };
+        let service = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
+        let mut client = db.client();
+        let count = |client: &mut postgres::Client| {
+            client
+                .query_one(
+                    "SELECT count(*) FROM site_health_alerts
+                 WHERE site_id='lab' AND agent_id='q8b' AND code='disk_low' AND occurred_at_ms=100",
+                    &[],
+                )
+                .unwrap()
+                .get::<_, i64>(0)
         };
         let health = HealthState::new();
         health.configure_linux_agent("lab", "q8b");
@@ -667,13 +678,22 @@ mod tests {
         ] {
             assert_eq!(send(msg).unwrap(), None);
         }
-        assert_eq!(count(), 0);
-        db.execute_batch("CREATE TRIGGER suppress BEFORE INSERT ON site_health_alerts WHEN NEW.code='disk_low' BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert_eq!(count(&mut client), 0);
+        client
+            .batch_execute(
+                "CREATE FUNCTION suppress_alert() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN NULL; END $$;
+             CREATE TRIGGER suppress BEFORE INSERT ON site_health_alerts
+             FOR EACH ROW WHEN (NEW.code='disk_low') EXECUTE FUNCTION suppress_alert();",
+            )
+            .unwrap();
         assert!(send(first.clone()).is_err());
-        assert_eq!(count(), 0);
-        db.execute_batch("DROP TRIGGER suppress").unwrap();
+        assert_eq!(count(&mut client), 0);
+        client
+            .batch_execute("DROP TRIGGER suppress ON site_health_alerts")
+            .unwrap();
         assert_eq!(send(first.clone()).unwrap(), Some(alert(7, 100)));
-        assert_eq!(count(), 1);
+        assert_eq!(count(&mut client), 1);
         assert_eq!(send(first.clone()).unwrap(), Some(alert(7, 100)));
         send(message(&t.queue, queue(8, 1))).unwrap();
         send(message(&t.queue, queue(7, 42))).unwrap();
@@ -682,13 +702,14 @@ mod tests {
             send(message(&t.alert, alert(8, 100))).unwrap(),
             Some(alert(8, 100))
         );
-        assert_eq!(count(), 1);
+        assert_eq!(count(&mut client), 1);
         assert!(service.lock().unwrap().snapshot(None).devices.is_empty());
     }
 
     #[test]
     fn heartbeat_deadline_replay_and_restart_in_same_boot() {
-        let service = shared_service(SiteService::open_in_memory("lab").unwrap());
+        let Some(db) = TestDb::new() else { return };
+        let service = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
         let cfg = config();
         let health = HealthState::new();
         health.configure_linux_agent("lab", "q8b");

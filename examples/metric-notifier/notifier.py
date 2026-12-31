@@ -9,15 +9,15 @@ import math
 import os
 import re
 import smtplib
-import sqlite3
 import ssl
 import sys
 import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from urllib.parse import urlsplit
+
+import psycopg
 
 MAX_BYTES = 16384
 TIMEOUT = 3
@@ -210,6 +210,10 @@ def sender_for(env):
     return robot(env, channel)
 
 
+def connect(url):
+    return psycopg.connect(url, autocommit=True, connect_timeout=3)
+
+
 class Relay(HTTPServer):
     """Serial delivery prevents concurrent duplicate sends within this process."""
 
@@ -218,8 +222,15 @@ class Relay(HTTPServer):
             raise ValueError
         self.expected = ("Bearer " + token).encode()
         self.deliver = send
-        self.database = database
-        database.execute("CREATE TABLE IF NOT EXISTS delivered (key TEXT PRIMARY KEY)")
+        self.database_url = database
+        with connect(database) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM pg_extension WHERE extname='timescaledb'"
+            ).fetchone():
+                raise ValueError
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS metric_delivery_receipts (key TEXT PRIMARY KEY)"
+            )
         super().__init__(("127.0.0.1", port), Handler)
 
     def get_request(self):
@@ -238,15 +249,18 @@ class Relay(HTTPServer):
             text = render(decode(body))
         except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
             return 400
-        if self.database.execute(
-            "SELECT 1 FROM delivered WHERE key=?", (key,)
-        ).fetchone():
-            return 204
-        if not self.deliver(text, key):
-            return 502
-        with self.database:
-            self.database.execute("INSERT INTO delivered VALUES (?)", (key,))
-        return 204
+        # The unique key serializes competing relays. A rejected delivery or
+        # exception rolls back the claim so another attempt can retry it.
+        with connect(self.database_url) as conn, conn.transaction() as tx:
+            conn.execute("SET LOCAL lock_timeout = '3s'")
+            claimed = conn.execute(
+                "INSERT INTO metric_delivery_receipts(key) VALUES (%s) "
+                "ON CONFLICT DO NOTHING RETURNING key", (key,)
+            ).fetchone()
+            delivered = not claimed or self.deliver(text, key)
+            if not delivered:
+                raise psycopg.Rollback(tx)
+        return 204 if delivered else 502
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -302,21 +316,9 @@ def main():
         raise ValueError
     token = required(env, "IOTA_METRIC_TOKEN")
     send = sender_for(env)
-    state = Path(
-        env.get("IOTA_NOTIFY_STATE", "~/.local/state/iota-metric-notifier")
-    ).expanduser()
-    if not state.is_absolute():
-        raise ValueError
-    state.mkdir(parents=True, mode=0o700, exist_ok=True)
-    path = state / "receipts.sqlite"
-    if state.is_symlink() or state.stat().st_mode & 0o077 or path.is_symlink():
-        raise ValueError
-    database = sqlite3.connect(path, timeout=1)
-    try:
-        with Relay(port, token, database, send) as server:
-            server.serve_forever()
-    finally:
-        database.close()
+    database = required(env, "IOTA_NOTIFY_DATABASE_URL")
+    with Relay(port, token, database, send) as server:
+        server.serve_forever()
 
 
 if __name__ == "__main__":
@@ -325,4 +327,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except Exception:
-        sys.exit("通知适配器无法启动，请检查环境变量、私有目录和本机端口")
+        sys.exit("通知适配器无法启动，请检查环境变量、TimescaleDB 和本机端口")

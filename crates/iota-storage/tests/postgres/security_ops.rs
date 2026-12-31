@@ -1,14 +1,17 @@
 //! Monitor real outbox transitions, archive outages and durable policy decisions.
-use super::temporary_path;
+use crate::{common, faults};
 use iota_storage::{
     AlertStatus, AuthPolicy, NotificationQueue, PolicyFingerprints, PolicyRejection, PolicySummary,
-    SqliteSiteStore,
+    PostgresSiteStore,
 };
-use rusqlite::Connection;
 
 #[test]
 fn queue_partitions_destinations_leases_and_deadlines_without_mutating_jobs() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let a = "a".repeat(64);
     let b = "b".repeat(64);
     for (site, at, target) in [("lab", 1, &a), ("lab", 60_001, &b), ("other", 1, &a)] {
@@ -25,7 +28,9 @@ fn queue_partitions_destinations_leases_and_deadlines_without_mutating_jobs() {
             )
             .unwrap();
     }
-    let queue = |time| store.security_status("lab", Some(&a), time).unwrap().queue;
+    let queue = |store: &mut PostgresSiteStore, time| {
+        store.security_status("lab", Some(&a), time).unwrap().queue
+    };
     let mut expected = NotificationQueue {
         total: 2,
         due: 1,
@@ -34,41 +39,56 @@ fn queue_partitions_destinations_leases_and_deadlines_without_mutating_jobs() {
         next_due_at_ms: Some(1),
         ..Default::default()
     };
-    assert_eq!(queue(70_000), expected);
+    assert_eq!(queue(&mut store, 70_000), expected);
     let stale = store
-        .claim_auth_notification("lab", &a, 70_000)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &a,
+            70_000,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     expected.max_attempts = 1;
     expected.due = 0;
     expected.in_flight = 1;
     expected.next_due_at_ms = Some(130_000);
-    assert_eq!(queue(129_999), expected);
+    assert_eq!(queue(&mut store, 129_999), expected);
     expected.due = 1;
     expected.in_flight = 0;
     expected.retried = 1;
-    assert_eq!(queue(130_000), expected);
+    assert_eq!(queue(&mut store, 130_000), expected);
     let live = store
-        .claim_auth_notification("lab", &a, 130_000)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &a,
+            130_000,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     assert!(store.finish_auth_notification(stale, false).is_err());
-    assert_eq!(queue(130_000).in_flight, 1);
+    assert_eq!(queue(&mut store, 130_000).in_flight, 1);
     store.finish_auth_notification(live, false).unwrap();
     expected.max_attempts = 2;
     expected.due = 0;
     expected.waiting = 1;
     expected.next_due_at_ms = Some(140_000);
-    assert_eq!(queue(139_999), expected);
+    assert_eq!(queue(&mut store, 139_999), expected);
     let disabled = store.security_status("lab", None, 140_000).unwrap().queue;
     assert_eq!((disabled.paused, disabled.next_due_at_ms), (2, None));
     let live = store
-        .claim_auth_notification("lab", &a, 140_000)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &a,
+            140_000,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     store.finish_auth_notification(live, true).unwrap();
     assert_eq!(
-        queue(140_001),
+        queue(&mut store, 140_001),
         NotificationQueue {
             total: 1,
             paused: 1,
@@ -88,19 +108,23 @@ fn queue_partitions_destinations_leases_and_deadlines_without_mutating_jobs() {
 
 #[test]
 fn archive_health_and_outage_transitions_commit_together_across_restarts() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER suppress BEFORE INSERT ON security_incidents BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
+    let mut db = faults::client(&fixture);
+    db.batch_execute("CREATE TRIGGER suppress BEFORE INSERT ON security_incidents FOR EACH ROW EXECUTE FUNCTION skip_write();").unwrap();
     assert!(store.record_archive_result("lab", 1, false).is_err());
     assert_eq!(
         store.security_status("lab", None, 1).unwrap().archive,
         Default::default()
     );
-    db.execute_batch("DROP TRIGGER suppress").unwrap();
+    db.batch_execute("DROP TRIGGER suppress ON security_incidents")
+        .unwrap();
     store.record_archive_result("lab", 2, false).unwrap();
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     store.record_archive_result("lab", 3, false).unwrap();
     let health = store.security_status("lab", None, 4).unwrap().archive;
     assert_eq!(
@@ -133,14 +157,15 @@ fn archive_health_and_outage_transitions_commit_together_across_restarts() {
         (events[1].occurrences, events[1].recovered_at_ms),
         (2, Some(4))
     );
-    drop((db, store));
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn policy_audit_uses_last_applied_snapshot_does_not_disclose_fingerprints_and_cannot_be_replaced() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let policy = PolicySummary {
         window_secs: 60,
         alert_threshold: 5,
@@ -167,18 +192,19 @@ fn policy_audit_uses_last_applied_snapshot_does_not_disclose_fingerprints_and_ca
         archive_directory: [4; 32],
     };
     let id = store
-        .record_policy_decision("lab", 10, 1, Ok((&policy, &hashes)))
+        .record_policy_with_destination("lab", 10, 1, Ok((&policy, &hashes)), None)
         .unwrap();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER suppress BEFORE INSERT ON security_incidents BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let mut db = faults::client(&fixture);
+    db.batch_execute("CREATE TRIGGER suppress BEFORE INSERT ON security_incidents FOR EACH ROW EXECUTE FUNCTION skip_write();").unwrap();
     assert!(
         store
-            .record_policy_decision("lab", 11, 1, Err(PolicyRejection::InvalidConfig))
+            .record_policy_with_destination("lab", 11, 1, Err(PolicyRejection::InvalidConfig), None)
             .is_err()
     );
-    db.execute_batch("DROP TRIGGER suppress").unwrap();
+    db.batch_execute("DROP TRIGGER suppress ON security_incidents")
+        .unwrap();
     let rejected = store
-        .record_policy_decision("lab", 11, 1, Err(PolicyRejection::InvalidConfig))
+        .record_policy_with_destination("lab", 11, 1, Err(PolicyRejection::InvalidConfig), None)
         .unwrap();
     let event = store
         .security_incidents("lab", None, None, 1)
@@ -195,13 +221,13 @@ fn policy_audit_uses_last_applied_snapshot_does_not_disclose_fingerprints_and_ca
         ..policy.clone()
     };
     store
-        .record_policy_decision("other", 12, 1, Ok((&next, &hashes)))
+        .record_policy_with_destination("other", 12, 1, Ok((&next, &hashes)), None)
         .unwrap();
     store
-        .record_policy_decision("lab", 9, 2, Ok((&next, &hashes)))
+        .record_policy_with_destination("lab", 9, 2, Ok((&next, &hashes)), None)
         .unwrap();
     drop(store);
-    let store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let page = store.policy_audit("lab", None, 2).unwrap();
     assert_eq!(page.next_before_id, Some(rejected));
     assert!(
@@ -227,10 +253,8 @@ fn policy_audit_uses_last_applied_snapshot_does_not_disclose_fingerprints_and_ca
     for sql in [
         "UPDATE security_policy_audit SET revision=5",
         "DELETE FROM security_policy_audit",
-        "INSERT OR REPLACE INTO security_policy_audit SELECT * FROM security_policy_audit",
+        "INSERT INTO security_policy_audit SELECT * FROM security_policy_audit",
     ] {
-        assert!(db.execute_batch(sql).is_err());
+        assert!(db.batch_execute(sql).is_err());
     }
-    drop((db, store));
-    std::fs::remove_file(path).unwrap();
 }

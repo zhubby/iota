@@ -1,5 +1,8 @@
 //! Site runtime configuration and lifecycle contract tests.
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
 use std::{
     collections::BTreeSet,
     fs,
@@ -11,7 +14,9 @@ use std::{
 use iota_device::LinuxAgentBinding;
 use iota_site_runtime::{
     BrokerSection, SiteConfig, SiteProcess, load_config, load_config_with_environment,
+    load_timescaledb_config, load_timescaledb_config_with_environment,
 };
+use iota_site_service::SiteService;
 
 // Cargo sets this to a valid test bearer value. Host paths may contain spaces.
 const TEST_TOKEN_ENV: &str = "CARGO_PKG_NAME";
@@ -32,7 +37,7 @@ fn toml_config_loads_defaults_and_explicit_values() {
         r#"
 [site]
 id = "greenhouse"
-database_path = "var/greenhouse.sqlite"
+database_url_file = "var/greenhouse.url"
 
 [http]
 bind = "127.0.0.1:18080"
@@ -47,8 +52,8 @@ enabled = false
     let config = load_config(&path).expect("load config");
     assert_eq!(config.site.id, "greenhouse");
     assert_eq!(
-        config.site.database_path,
-        PathBuf::from("var/greenhouse.sqlite")
+        config.site.database_url_file,
+        Some(PathBuf::from("var/greenhouse.url"))
     );
     assert_eq!(
         config.http.bind,
@@ -71,6 +76,10 @@ fn config_environment_overrides_use_the_scoped_double_underscore_prefix() {
     fs::write(&path, "[site]\nid = \"lab\"\n").expect("write config");
     let mut environment = config::Map::new();
     environment.insert(
+        "IOTA_CONFIG_SITE__DATABASE_URL_ENV".into(),
+        "IOTA_DATABASE_URL".into(),
+    );
+    environment.insert(
         "IOTA_CONFIG_HTTP__BIND".to_owned(),
         "127.0.0.1:18081".to_owned(),
     );
@@ -87,29 +96,81 @@ fn timescaledb_backend_requires_one_private_url_source() {
         r#"
 [site]
 id = "lab"
-database_backend = "timescaledb"
 database_url_env = "IOTA_DATABASE_URL"
 "#,
     )
     .expect("write config");
-    let config = load_config(&path).expect("load TimescaleDB config");
-    assert_eq!(
-        config.site.database_backend,
-        iota_site_runtime::DatabaseBackend::Timescaledb
-    );
+    let config = load_timescaledb_config(&path).expect("load TimescaleDB config");
     assert_eq!(
         config.site.database_url_env.as_deref(),
         Some("IOTA_DATABASE_URL")
     );
 
-    fs::write(
-        &path,
-        "[site]\nid = \"lab\"\ndatabase_backend = \"timescaledb\"\n",
-    )
-    .expect("rewrite config");
-    let error = load_config(&path).expect_err("missing URL source must fail closed");
+    fs::write(&path, "[site]\nid = \"lab\"\n").expect("rewrite config");
+    let error = load_timescaledb_config(&path).expect_err("missing URL source must fail closed");
     assert!(error.to_string().contains("exactly one"));
     fs::remove_file(path).expect("remove config");
+}
+
+#[test]
+fn all_config_loaders_reject_legacy_database_path() {
+    let path = temp_config_path("timescaledb-legacy-path");
+    fs::write(
+        &path,
+        r#"
+[site]
+id = "lab"
+database_path = "site.sqlite"
+database_url_env = "IOTA_DATABASE_URL"
+"#,
+    )
+    .expect("write config");
+    for result in [
+        load_config(&path),
+        load_timescaledb_config(&path),
+        iota_site_runtime::load_recovery_config(&path),
+    ] {
+        let error = result.expect_err("legacy database paths must be rejected");
+        assert!(error.to_string().contains("database_path"));
+    }
+    fs::write(
+        &path,
+        "[site]\nid='lab'\ndatabase_url_env='IOTA_DATABASE_URL'\n",
+    )
+    .unwrap();
+    let environment =
+        config::Map::from_iter([("IOTA_CONFIG_SITE__DATABASE_PATH".into(), ":memory:".into())]);
+    let error = load_config_with_environment(&path, Some(environment)).unwrap_err();
+    assert!(error.to_string().contains("database_path"));
+    fs::remove_file(path).expect("remove config");
+}
+
+#[test]
+fn inline_database_url_is_redacted_in_site_config_diagnostics() {
+    let mut config = SiteConfig::default();
+    config.site.database_url = Some("postgres://user:example-pass@127.0.0.1/test".into());
+    config.validate().unwrap();
+    assert!(!format!("{config:?}").contains("example-pass"));
+}
+
+#[test]
+fn timescaledb_loader_defaults_backend_and_keeps_url_out_of_file() {
+    let path = temp_config_path("timescaledb-loader");
+    fs::write(&path, "[site]\nid = \"lab\"\n").expect("write config");
+    let mut environment = config::Map::new();
+    environment.insert(
+        "IOTA_CONFIG_SITE__DATABASE_URL_ENV".to_owned(),
+        "IOTA_DATABASE_URL".to_owned(),
+    );
+    let loaded = load_timescaledb_config_with_environment(&path, Some(environment))
+        .expect("load TimescaleDB-only config");
+    fs::remove_file(path).expect("remove config");
+    assert_eq!(loaded.site.database_url_file, None);
+    assert_eq!(loaded.site.database_url, None);
+    assert_eq!(
+        loaded.site.database_url_env.as_deref(),
+        Some("IOTA_DATABASE_URL")
+    );
 }
 
 #[test]
@@ -120,6 +181,7 @@ fn http_actor_permissions_load_from_file_and_environment() {
         r#"
 [site]
 id = "lab"
+database_url_env = "IOTA_DATABASE_URL"
 
 [http]
 actor_id = "reviewer"
@@ -153,6 +215,7 @@ fn mqtt_worker_settings_load_from_file_and_environment_overrides() {
         r#"
 [site]
 id = "lab"
+database_url_env = "IOTA_DATABASE_URL"
 
 [mqtt]
 enabled = true
@@ -186,6 +249,7 @@ fn linux_agent_settings_load_and_environment_override() {
         r#"
 [site]
 id = "lab"
+database_url_env = "IOTA_DATABASE_URL"
 
 [linux_agent]
 enabled = true
@@ -220,9 +284,15 @@ points = ["temperature"]
     assert_eq!(config.linux_agent.bindings.len(), 1);
 }
 
+fn test_config() -> SiteConfig {
+    let mut config = SiteConfig::default();
+    config.site.database_url_env = Some("IOTA_DATABASE_URL".into());
+    config
+}
+
 #[test]
 fn enabled_linux_agent_requires_a_non_empty_binding_allowlist() {
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.linux_agent.enabled = true;
     let error = match SiteProcess::new(config) {
         Ok(_) => panic!("enabled Linux Agent must have bindings"),
@@ -233,7 +303,7 @@ fn enabled_linux_agent_requires_a_non_empty_binding_allowlist() {
 
 #[test]
 fn linux_agent_socket_mode_rejects_world_write_and_non_permission_bits() {
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.linux_agent.enabled = true;
     config.linux_agent.bindings = vec![LinuxAgentBinding {
         agent_id: "host-01".into(),
@@ -254,14 +324,14 @@ fn linux_agent_socket_mode_rejects_world_write_and_non_permission_bits() {
 
 #[test]
 fn disabled_linux_agent_is_ready_without_starting_a_socket_worker() {
-    let config = SiteConfig::default();
+    let config = test_config();
     let process = SiteProcess::new(config).expect("process");
     assert!(process.health().snapshot().linux_agent_ready);
 }
 
 #[test]
 fn enabled_linux_agent_is_unready_until_the_worker_connects() {
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.linux_agent.enabled = true;
     config.linux_agent.bindings = vec![LinuxAgentBinding {
         agent_id: "host-01".into(),
@@ -286,7 +356,7 @@ fn linux_agent_binding_fixture_is_serializable() {
 
 #[test]
 fn mqtt_tls_files_cannot_be_configured_with_plain_mqtt() {
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.mqtt.enabled = true;
     config.mqtt.tls_ca_path = Some("ca.pem".into());
     let error = match SiteProcess::new(config) {
@@ -298,7 +368,7 @@ fn mqtt_tls_files_cannot_be_configured_with_plain_mqtt() {
 
 #[test]
 fn invalid_broker_credentials_are_rejected_before_runtime_assembly() {
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.broker = BrokerSection {
         username_env: Some("IOTA_BROKER_USER".into()),
         ..config.broker
@@ -312,7 +382,7 @@ fn invalid_broker_credentials_are_rejected_before_runtime_assembly() {
 
 #[test]
 fn embedded_broker_rejects_external_acl_artifact_configuration() {
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.broker.enabled = true;
     config.broker.external_acl_path = Some(PathBuf::from("/tmp/iota-acl.conf"));
     config.broker.acl_site_username = Some("site-service".into());
@@ -333,7 +403,7 @@ fn embedded_broker_rejects_external_acl_artifact_configuration() {
 
 #[test]
 fn external_crl_requires_rendered_mtls_configuration() {
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.broker.external_tls_crl_path = Some("/run/iota/client-crl.pem".into());
     let error = match SiteProcess::new(config) {
         Ok(_) => panic!("a CRL path must not be silently ignored"),
@@ -341,7 +411,7 @@ fn external_crl_requires_rendered_mtls_configuration() {
     };
     assert!(error.to_string().contains("external_tls_crl_path"));
 
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.broker.external_acl_path = Some(PathBuf::from("/tmp/iota-acl.conf"));
     config.broker.external_config_path = Some(PathBuf::from("/tmp/iota-mosquitto.conf"));
     config.broker.external_tls_crl_path = Some("/run/iota/client-crl.pem".into());
@@ -359,7 +429,7 @@ fn external_crl_requires_rendered_mtls_configuration() {
 
 #[test]
 fn disabled_broker_counts_as_ready_without_starting_a_listener() {
-    let config = SiteConfig::default();
+    let config = test_config();
     let process = SiteProcess::new(config).expect("process");
     let health = process.health().snapshot();
     assert!(health.site_ready);
@@ -371,17 +441,23 @@ fn disabled_broker_counts_as_ready_without_starting_a_listener() {
 
 #[tokio::test]
 async fn run_until_marks_http_ready_then_drains_on_shutdown() {
+    let Some(db) = common::TestDb::new_async().await else {
+        return;
+    };
     let mut config = SiteConfig::default();
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = "127.0.0.1:0".parse().expect("bind");
     config.http.token_env = TEST_TOKEN_ENV.into();
-    let database_path = temp_config_path("runtime.sqlite");
-    config.site.database_path = database_path.clone();
     let process = SiteProcess::new(config).expect("process");
     let health = process.health();
+    let shared = iota_http::shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(process.run_until(async move {
-        let _ = shutdown_rx.await;
-    }));
+    let task =
+        tokio::spawn(
+            process.run_until_with_shared_service(shared, "test-token", async move {
+                let _ = shutdown_rx.await;
+            }),
+        );
 
     for _ in 0..50 {
         if health.snapshot().http_ready {
@@ -397,15 +473,16 @@ async fn run_until_marks_http_ready_then_drains_on_shutdown() {
     assert!(!report.broker_enabled);
     assert!(!health.snapshot().http_ready);
     assert!(health.snapshot().shutting_down);
-    let _ = std::fs::remove_file(database_path);
 }
 
 #[tokio::test]
 async fn external_acl_artifact_is_written_before_runtime_serves() {
-    let database_path = temp_config_path("acl.sqlite");
     let acl_path = temp_config_path("mosquitto.acl");
+    let Some(db) = common::TestDb::new_async().await else {
+        return;
+    };
     let mut config = SiteConfig::default();
-    config.site.database_path = database_path.clone();
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = "127.0.0.1:0".parse().expect("bind");
     config.http.token_env = TEST_TOKEN_ENV.into();
     config.broker.external_acl_path = Some(acl_path.clone());
@@ -416,10 +493,14 @@ async fn external_acl_artifact_is_written_before_runtime_serves() {
         .insert("fan-01".into(), "fan-01-user".into());
     let process = SiteProcess::new(config).expect("process");
     let health = process.health();
+    let shared = iota_http::shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(process.run_until(async move {
-        let _ = shutdown_rx.await;
-    }));
+    let task =
+        tokio::spawn(
+            process.run_until_with_shared_service(shared, "test-token", async move {
+                let _ = shutdown_rx.await;
+            }),
+        );
 
     for _ in 0..50 {
         if health.snapshot().http_ready {
@@ -432,17 +513,18 @@ async fn external_acl_artifact_is_written_before_runtime_serves() {
     assert!(acl.contains("topic write iota/v1/lab/+/command"));
     shutdown_tx.send(()).expect("shutdown receiver");
     task.await.expect("runtime task").expect("run report");
-    let _ = fs::remove_file(database_path);
     let _ = fs::remove_file(acl_path);
 }
 
 #[tokio::test]
 async fn external_mosquitto_config_is_written_with_mtls_directives() {
-    let database_path = temp_config_path("external-mtls.sqlite");
     let acl_path = temp_config_path("external-mtls.acl");
     let config_path = temp_config_path("external-mtls.conf");
+    let Some(db) = common::TestDb::new_async().await else {
+        return;
+    };
     let mut config = SiteConfig::default();
-    config.site.database_path = database_path.clone();
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = "127.0.0.1:0".parse().expect("bind");
     config.http.token_env = TEST_TOKEN_ENV.into();
     config.broker.external_acl_path = Some(acl_path.clone());
@@ -460,10 +542,14 @@ async fn external_mosquitto_config_is_written_with_mtls_directives() {
         .insert("fan-01".into(), "fan-01-user".into());
     let process = SiteProcess::new(config).expect("process");
     let health = process.health();
+    let shared = iota_http::shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(process.run_until(async move {
-        let _ = shutdown_rx.await;
-    }));
+    let task =
+        tokio::spawn(
+            process.run_until_with_shared_service(shared, "test-token", async move {
+                let _ = shutdown_rx.await;
+            }),
+        );
     for _ in 0..50 {
         if health.snapshot().http_ready {
             break;
@@ -478,14 +564,14 @@ async fn external_mosquitto_config_is_written_with_mtls_directives() {
     assert!(rendered.contains("password_file /run/iota/mosquitto.passwd"));
     shutdown_tx.send(()).expect("shutdown receiver");
     task.await.expect("runtime task").expect("run report");
-    for path in [database_path, acl_path, config_path] {
+    for path in [acl_path, config_path] {
         let _ = fs::remove_file(path);
     }
 }
 
 #[test]
 fn external_mtls_without_identity_mapping_requires_a_password_file() {
-    let mut config = SiteConfig::default();
+    let mut config = test_config();
     config.broker.external_acl_path = Some(PathBuf::from("/tmp/iota-acl.conf"));
     config.broker.external_config_path = Some(PathBuf::from("/tmp/iota-mosquitto.conf"));
     config.broker.external_tls_cert_path = Some("/run/iota/server.pem".into());

@@ -1,4 +1,8 @@
 //! Real authenticated history and rule requests over an isolated site.
+
+mod common;
+use common::TestDb;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -6,7 +10,6 @@ use axum::{
 };
 use iota_flow_graph::PointCatalog;
 use iota_http::{HealthState, Role, UserDirectory, router_with_users, shared_service};
-use iota_site_service::SiteService;
 use serde_json::{Value, json};
 
 use tower::ServiceExt;
@@ -39,7 +42,10 @@ async fn request(
 
 #[tokio::test]
 async fn history_and_rules_are_site_scoped_and_admin_writes_are_audited() {
-    let service = shared_service(SiteService::open_in_memory("lab").unwrap());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(db.service());
     let users = UserDirectory::new(
         "lab",
         vec![

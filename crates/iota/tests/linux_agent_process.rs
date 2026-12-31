@@ -1,16 +1,18 @@
-//! Exercise the site binary's signal path while its Linux Agent is unavailable.
+//! Exercise the site binary while a configured dependency is unavailable.
 
 #![cfg(unix)]
+
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
 
 use std::{
     fs,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::DirBuilderExt,
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
     process::{Child, Command},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use iota_site_service::SiteService;
@@ -19,17 +21,75 @@ use serde_json::Value;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct TestSite {
-    dir: PathBuf,
-    child: Option<Child>,
+    _dir: tempfile::TempDir,
+    child: Child,
+    address: SocketAddr,
+}
+
+impl TestSite {
+    fn start(url: &str, agent_settings: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        fs::write(
+            dir.path().join("site.toml"),
+            format!(
+                r#"
+[site]
+id = "lab"
+database_url_env = "IOTA_TEST_SITE_URL"
+[http]
+bind = "{address}"
+{agent_settings}
+"#
+            ),
+        )
+        .unwrap();
+        drop(listener);
+        let child = Command::new(env!("CARGO_BIN_EXE_iota"))
+            .args(["serve", "--config", "site.toml"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("IOTA_TEST_SITE_URL", url)
+            .env("IOTA_SITE_TOKEN", "test-only")
+            .spawn()
+            .expect("start site");
+
+        Self {
+            _dir: dir,
+            child,
+            address,
+        }
+    }
+
+    fn stop(mut self) {
+        let child = &mut self.child;
+        assert!(child.try_wait().unwrap().is_none());
+        let signal = Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status()
+            .expect("signal test site");
+        assert!(signal.success());
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "site exited with {status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "site ignored SIGTERM");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Drop for TestSite {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -61,27 +121,13 @@ fn probe(address: SocketAddr, path: &str, expected_status: &str) -> Value {
 
 #[test]
 fn site_stays_live_and_handles_sigterm_while_waiting_for_agent() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("iota-site-{}-{nonce}", std::process::id()));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .expect("create isolated site");
-    let mut site = TestSite { dir, child: None };
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let address = listener.local_addr().unwrap();
-    fs::write(
-        site.dir.join("site.toml"),
-        format!(
-            r#"
-[site]
-id = "lab"
-database_path = "site.sqlite"
-[http]
-bind = "{address}"
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    db.init();
+    let site = TestSite::start(
+        &db.url,
+        r#"
 [linux_agent]
 enabled = true
 agent_id = "host-01"
@@ -92,48 +138,80 @@ agent_id = "host-01"
 site_id = "lab"
 device_id = "host-temp"
 points = ["temperature"]
-"#
-        ),
-    )
-    .unwrap();
-    drop(listener);
-    let child = site.child.insert(
-        Command::new(env!("CARGO_BIN_EXE_iota"))
-            .args(["serve", "--config", "site.toml"])
-            .current_dir(&site.dir)
-            .env_clear()
-            .env("IOTA_SITE_TOKEN", "test-only")
-            .spawn()
-            .expect("start site"),
+"#,
     );
-
+    let address = site.address;
     assert_eq!(probe(address, "/healthz", "200")["status"], "ok");
     // Allow multiple 250 ms retries before checking that the outage is deduplicated.
     thread::sleep(Duration::from_millis(600));
     let ready = probe(address, "/readyz", "503");
     assert_eq!(ready["linux_agent_ready"], false);
     assert_eq!(ready["database_ready"], true);
-    assert!(child.try_wait().unwrap().is_none());
-    let signal = Command::new("kill")
-        .arg("-TERM")
-        .arg(child.id().to_string())
-        .status()
-        .expect("signal test site");
-    assert!(signal.success());
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "site exited with {status}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "site ignored SIGTERM");
-        thread::sleep(Duration::from_millis(10));
-    }
+    site.stop();
 
-    let reopened = SiteService::open(site.dir.join("site.sqlite"), "lab").unwrap();
+    let count: i64 = db
+        .client()
+        .query_one(
+            "SELECT count(*) FROM site_health_alerts WHERE site_id='lab'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    let reopened = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     let alerts = reopened.linux_agent_health().unwrap();
     assert_eq!(alerts.len(), 1, "{alerts:?}");
     assert_eq!(alerts[0].agent_id, "host-01");
     assert_eq!(alerts[0].code, "agent_startup_failed");
     assert!(reopened.persisted().unwrap().events.is_empty());
+}
+
+#[test]
+fn idle_site_loses_readiness_when_its_postgres_session_disconnects() {
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    db.init();
+    let tag = format!("iota-probe-{}", &iota_http::generate_token().unwrap()[..32]);
+    let url = format!("{}&application_name={tag}", db.url);
+    let site = TestSite::start(&url, "");
+    let address = site.address;
+    assert_eq!(probe(address, "/readyz", "200")["database_ready"], true);
+
+    // A stalled probe has a bounded deadline and must not latch a worker
+    // failure. The original connection can still serve traffic after unlock.
+    let mut observer = db.client();
+    let mut blocked = observer.transaction().unwrap();
+    blocked
+        .batch_execute("LOCK TABLE iota_schema IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    assert_eq!(probe(address, "/readyz", "503")["database_ready"], false);
+    assert_eq!(probe(address, "/healthz", "200")["status"], "ok");
+    blocked.commit().unwrap();
+    assert_eq!(probe(address, "/readyz", "200")["database_ready"], true);
+
+    // Only terminate the connection opened for this test's child process.
+    // An independent connection to the same database stays healthy throughout.
+    let disconnected = observer
+        .query_one(
+            "SELECT pg_terminate_backend(pid, 2500)
+             FROM pg_stat_activity
+             WHERE datname=current_database() AND usename=current_user
+               AND backend_type='client backend' AND pid<>pg_backend_pid()
+               AND application_name=$1",
+            &[&tag],
+        )
+        .unwrap()
+        .get::<_, bool>(0);
+    assert!(disconnected);
+    assert_eq!(probe(address, "/readyz", "503")["database_ready"], false);
+    assert_eq!(probe(address, "/healthz", "200")["status"], "ok");
+    site.stop();
+
+    let restarted = TestSite::start(&db.url, "");
+    assert_eq!(
+        probe(restarted.address, "/readyz", "200")["database_ready"],
+        true
+    );
+    restarted.stop();
 }

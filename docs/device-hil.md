@@ -2,7 +2,9 @@
 
 本文用于 IoTA 站点接入真实开发板或单片机前的受控联调。联调默认先做只读检查，只有完成设备、Broker、证书和硬件保护核对后，才可以单独批准命令动作。
 
-Linux 主机只读采集和离线补发见[首次临时验收](docker-q8b.md)。[Q8B 常驻实测](q8b-resident.md)使用独立的 Agent IPC 和 MQTT 通道，记录了真实热区报告、mTLS、ACL、设备证书撤销和换代。后续[整板重启、业务断网和自动续期](q8b-recovery.md)已实测新旧证书握手与换证后恢复，范围限于实验室单板只读接入。
+Linux 主机只读采集和离线补发见[首次临时验收](docker-q8b.md)。[Q8B 常驻实测](q8b-resident.md)使用独立的 Agent IPC 和 MQTT 通道，记录了真实热区报告、mTLS、ACL、设备证书撤销和换代。后续[整板重启、业务断网和自动续期](q8b-recovery.md)已实测新旧证书握手与换证后恢复，范围限于存储切换前的实验室单板只读接入。
+
+验收现版站点时，先核对 TimescaleDB 的扩展和四张 hypertable，再检查[存活与就绪探针](http-access.md#存活与就绪探针)。只读 preflight 独立订阅 Broker，不访问站点数据库。验收站点持久化还需通过认证接口 `/api/v1/sites/{site_id}/devices` 和 `/api/v1/sites/{site_id}/events` 回读设备代次、报告序号和收件时间，与现场收到的报文核对。
 
 ## 联调记录
 
@@ -10,7 +12,7 @@ Linux 主机只读采集和离线补发见[首次临时验收](docker-q8b.md)。
 
 | 项目 | 记录内容 |
 |---|---|
-| 站点 | `site_id`、配置版本和运行时版本 |
+| 站点 | `site_id`、配置版本、运行时版本、TimescaleDB 扩展版本和就绪状态 |
 | 设备 | `device_id`、板型、固件版本、硬件批次 |
 | Broker | 地址、端口、Broker 版本、ACL 文件版本 |
 | TLS | 服务端证书 SAN、客户端证书身份、CA 指纹和轮换时间 |

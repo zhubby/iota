@@ -1,10 +1,10 @@
 //! Local application assembly for one IoTA site.
 //!
-//! `SiteService` wires the pure site projection to the SQLite adapter. It is a
+//! `SiteService` wires the pure site projection to a durable storage adapter. It is a
 //! synchronous, transport-neutral boundary for a future HTTP or MQTT process.
 //! No method here opens a socket or sends a device command.
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use iota_assistant::{
     ApprovalRecord, ApprovalValidationError, FlowDraft, flow_digest, validate_approval,
@@ -27,8 +27,9 @@ use iota_storage::{
     FlowRunRecord, HandoverPage, HealthAlertCursor, HealthAlertPage, HealthAlertQuery,
     IncidentPage, IncidentQuery, IncidentSeverity, IncidentStats, LiveFlow, NotificationRetry,
     OperationPage, OperationStart, OutboxItem, OutboxState, PersonalNotification,
-    PersonalNotificationPage, PolicyAuditPage, ReviewGuard, SecurityStatus, SessionInfo,
-    SiteHealthAlert, SqliteSiteStore, StorageError,
+    PersonalNotificationPage, PolicyAuditPage, PostgresSiteStore, PostgresSiteStoreHandle,
+    ReviewGuard, SecurityStatus, SessionInfo, SiteHealthAlert, SiteStore, StorageError,
+    TimescaleDbConfig, TimescaleDbStore,
 };
 pub use review::*;
 use thiserror::Error;
@@ -106,10 +107,47 @@ pub struct DispatchReport {
     pub records: Vec<DispatchRecord>,
 }
 
+/// One local credential replacement, bound to an existing administrator revision.
+/// Recovery never initializes a database or replays the site's device events.
+pub struct AdminRecovery {
+    store: PostgresSiteStore,
+    site: String,
+    actor: String,
+    revision: u64,
+}
+
+impl AdminRecovery {
+    /// Check the target before the caller creates a private credential file.
+    pub fn prepare(
+        config: &TimescaleDbConfig,
+        site: &str,
+        actor: &str,
+    ) -> Result<Self, StorageError> {
+        let connection = TimescaleDbStore::connect_existing(config)?;
+        let mut store = PostgresSiteStore::from_client(connection.into_client());
+        let admin = store
+            .account(site, actor)?
+            .filter(|account| account.enabled && account.roles.iter().any(|role| role == "admin"))
+            .ok_or(StorageError::AccountConflict)?;
+        Ok(Self {
+            store,
+            site: site.to_owned(),
+            actor: admin.actor_id,
+            revision: admin.revision,
+        })
+    }
+
+    /// Recheck the administrator and commit the new verifier and audit together.
+    pub fn commit(mut self, digest: [u8; 32], end: u64, now: u64) -> Result<(), StorageError> {
+        self.store
+            .recover_admin(&self.site, &self.actor, self.revision, digest, end, now)
+    }
+}
+
 /// One site's projection, durable event store and transport-neutral outbox.
 pub struct SiteService {
     site_id: String,
-    store: SqliteSiteStore,
+    store: PostgresSiteStoreHandle,
     hub: SiteHub,
     agent_channel: configuration::AgentChannel,
 }
@@ -126,29 +164,13 @@ impl std::fmt::Debug for SiteService {
 }
 
 impl SiteService {
-    /// Opens a file-backed site database and restores its event projection.
-    pub fn open(path: impl AsRef<Path>, site_id: impl Into<String>) -> Result<Self, ServiceError> {
-        let store = SqliteSiteStore::open(path)?;
-        Self::from_store(store, site_id)
-    }
-
-    /// Recovery must not bootstrap or migrate a site as a side effect.
-    pub fn open_for_recovery(
-        path: impl AsRef<Path>,
+    /// Opens a PostgreSQL/TimescaleDB site database and restores its event projection.
+    pub fn open_timescaledb(
+        url: impl Into<String>,
         site_id: impl Into<String>,
     ) -> Result<Self, ServiceError> {
-        Self::from_store(SqliteSiteStore::open_for_recovery(path)?, site_id)
-    }
-
-    /// Creates an in-memory site service for deterministic tests or a dry run.
-    pub fn open_in_memory(site_id: impl Into<String>) -> Result<Self, ServiceError> {
-        Self::from_store(SqliteSiteStore::open_in_memory()?, site_id)
-    }
-
-    fn from_store(
-        store: SqliteSiteStore,
-        site_id: impl Into<String>,
-    ) -> Result<Self, ServiceError> {
+        let config = TimescaleDbConfig::new(url.into()).map_err(StorageError::from)?;
+        let store = PostgresSiteStoreHandle::connect(&config)?;
         let site_id = site_id.into();
         if site_id.is_empty() {
             return Err(ServiceError::EmptySite);
@@ -168,16 +190,9 @@ impl SiteService {
         &self.site_id
     }
 
-    /// Online account changes must survive a station process restart.
-    #[must_use]
-    pub fn is_file_backed(&self) -> bool {
-        self.store.is_file_backed()
-    }
-
-    /// SQLite's resolved main database for site-local maintenance connections.
-    #[must_use]
-    pub fn database_path(&self) -> Option<&Path> {
-        self.store.database_path()
+    /// Checks the active database session without reconnecting or initializing a schema.
+    pub fn check_database_ready(&self) -> Result<(), ServiceError> {
+        Ok(self.store.check_ready()?)
     }
 
     /// Checks whether this site has initialized online account management.
@@ -230,20 +245,6 @@ impl SiteService {
     /// Sets deadlines on tokens imported from schema 10, once per site.
     pub fn ensure_token_expiry(&mut self, end: u64) -> Result<(), ServiceError> {
         Ok(self.store.ensure_token_expiry(&self.site_id, end)?)
-    }
-
-    /// Rotate an enabled administrator via the audited local recovery command.
-    pub fn recover_admin(
-        &mut self,
-        id: &str,
-        expected: u64,
-        digest: [u8; 32],
-        end: u64,
-        now: u64,
-    ) -> Result<(), ServiceError> {
-        Ok(self
-            .store
-            .recover_admin(&self.site_id, id, expected, digest, end, now)?)
     }
 
     /// Exchange an active personal token for a shorter session.
@@ -378,6 +379,74 @@ impl SiteService {
             request_id,
             actor_id,
             now_ms,
+        )?)
+    }
+
+    /// Claims one authentication or escalation notification for delivery.
+    pub fn claim_auth_notification(
+        &mut self,
+        destination: &str,
+        now_ms: u64,
+        max_attempts: u64,
+    ) -> Result<Option<iota_storage::AuthNotification>, ServiceError> {
+        Ok(self.store.claim_auth_notification_with_limit(
+            &self.site_id,
+            destination,
+            now_ms,
+            max_attempts,
+        )?)
+    }
+
+    /// Settles a previously claimed notification.
+    pub fn finish_auth_notification(
+        &mut self,
+        job: iota_storage::AuthNotification,
+        delivered: bool,
+    ) -> Result<(), ServiceError> {
+        Ok(self.store.finish_auth_notification(job, delivered)?)
+    }
+
+    /// Runs the independent security deadline maintenance pass.
+    pub fn maintain_security_deadlines(&mut self, now_ms: u64) -> Result<(), ServiceError> {
+        self.store
+            .expire_notification_leases(&self.site_id, now_ms)?;
+        self.store
+            .escalate_security_incidents(&self.site_id, now_ms)?;
+        self.store.rotate_duty(&self.site_id, now_ms)?;
+        Ok(())
+    }
+
+    /// Records an archive attempt without opening a database-specific handle.
+    pub fn record_archive_result(
+        &mut self,
+        now_ms: u64,
+        success: bool,
+    ) -> Result<(), ServiceError> {
+        Ok(self
+            .store
+            .record_archive_result(&self.site_id, now_ms, success)?)
+    }
+
+    /// Commits one policy audit decision through the active storage backend.
+    pub fn record_policy_with_destination(
+        &mut self,
+        now_ms: u64,
+        revision: u64,
+        decision: Result<
+            (
+                &iota_storage::PolicySummary,
+                &iota_storage::PolicyFingerprints,
+            ),
+            iota_storage::PolicyRejection,
+        >,
+        destination: Option<&str>,
+    ) -> Result<u64, ServiceError> {
+        Ok(self.store.record_policy_with_destination(
+            &self.site_id,
+            now_ms,
+            revision,
+            decision,
+            destination,
         )?)
     }
 
@@ -606,7 +675,7 @@ impl SiteService {
     /// Ingests a frame after a transport adapter has validated it.
     ///
     /// The frame remains transport-neutral and is committed through the same
-    /// SQLite transaction as direct protocol input. The adapter's in-memory
+    /// durable transaction as direct protocol input. The adapter's in-memory
     /// contract must run before this method, so a rejected frame never reaches
     /// the site store.
     pub fn ingest_adapter_frame(
@@ -895,7 +964,8 @@ impl SiteService {
                 && existing.flow_id == candidate.flow_id
                 && existing.base_revision == candidate.base_revision
                 && existing.draft_revision == candidate.draft_revision
-                && existing.draft_json == candidate.draft_json
+                && serde_json::from_str::<serde_json::Value>(&existing.draft_json).ok()
+                    == serde_json::from_str::<serde_json::Value>(&candidate.draft_json).ok()
                 && existing.owner_id == candidate.owner_id
             {
                 return Ok(existing);
@@ -1359,7 +1429,7 @@ impl SiteService {
     ///
     /// The event list must already contain validated site events with the next
     /// site-local identifiers. The storage adapter validates the complete
-    /// resulting projection before opening its SQLite transaction. No
+    /// resulting projection before opening its storage transaction. No
     /// transport claim or device write occurs here.
     pub fn commit_flow_checkpoint(
         &mut self,

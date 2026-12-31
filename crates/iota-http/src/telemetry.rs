@@ -6,7 +6,7 @@ use axum::{
     http::Uri,
     routing::get,
 };
-use iota_storage::telemetry::{History, HistoryQuery};
+use iota_storage::telemetry::History;
 use serde::Deserialize;
 
 pub(super) fn routes() -> Router {
@@ -30,8 +30,6 @@ struct Filters {
     to_ms: u64,
     buckets: Option<u32>,
 }
-static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-
 async fn history(
     Extension(state): Extension<ApiState>,
     Path(site): Path<String>,
@@ -40,40 +38,14 @@ async fn history(
     authorize_actor(&state.actor, &site, |_| true)?;
     let Query(f) = Query::<Filters>::try_from_uri(&uri).map_err(|_| ApiError::BadRequest)?;
     let buckets = f.buckets.unwrap_or(240);
-    let path = {
-        let service = state.checked_service()?;
-        if service.site_id() != site {
-            return Err(ApiError::NotFound);
-        }
-        let Some(path) = service.database_path().map(std::path::Path::to_owned) else {
-            return service
-                .history(&f.device_id, &f.point, f.from_ms, f.to_ms, buckets)
-                .map(Json)
-                .map_err(ApiError::from_service);
-        };
-        path
-    };
-    let permit = READERS
-        .try_acquire()
-        .map_err(|_| ApiError::RateLimited(1))?;
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        HistoryQuery {
-            site: &site,
-            device: &f.device_id,
-            point: &f.point,
-            from: f.from_ms,
-            to: f.to_ms,
-            buckets,
-        }
-        .read_file(&path)
+    let service = state.checked_service()?;
+    if service.site_id() != site {
+        return Err(ApiError::NotFound);
+    }
+    service
+        .history(&f.device_id, &f.point, f.from_ms, f.to_ms, buckets)
         .map(Json)
-        .map_err(|e| ApiError::from_service(e.into()))
-    })
-    .await
-    .map_err(|_| ApiError::Internal)??;
-    drop(state.checked_service()?);
-    Ok(result)
+        .map_err(ApiError::from_service)
 }
 
 use super::{ApiJson, Role, accounts::Object, now_ms, recorded, write};

@@ -1,12 +1,15 @@
 //! History, rule state and notification durability with caller-supplied clocks.
+mod common;
+#[path = "common/faults.rs"]
+mod faults;
 use iota_site::SiteHub;
 use iota_storage::{
-    SiteHealthAlert, SqliteSiteStore, StorageError,
+    PostgresSiteStore, SiteHealthAlert, StorageError,
     monitoring::{Condition, MetricRule},
     telemetry::HistoryQuery,
 };
 
-fn send(db: &mut SqliteSiteStore, hub: &mut SiteHub, time: u64, kind: &str, payload: &str) {
+fn send(db: &mut PostgresSiteStore, hub: &mut SiteHub, time: u64, kind: &str, payload: &str) {
     db.ingest(
         "lab",
         hub,
@@ -16,7 +19,7 @@ fn send(db: &mut SqliteSiteStore, hub: &mut SiteHub, time: u64, kind: &str, payl
     )
     .unwrap();
 }
-fn init(db: &mut SqliteSiteStore) -> SiteHub {
+fn init(db: &mut PostgresSiteStore) -> SiteHub {
     let mut hub = SiteHub::new();
     send(
         db,
@@ -34,7 +37,7 @@ fn init(db: &mut SqliteSiteStore) -> SiteHub {
     );
     hub
 }
-fn report(db: &mut SqliteSiteStore, hub: &mut SiteHub, at: u64, seq: u64, value: i32) {
+fn report(db: &mut PostgresSiteStore, hub: &mut SiteHub, at: u64, seq: u64, value: i32) {
     send(
         db,
         hub,
@@ -61,7 +64,11 @@ fn policy() -> MetricRule {
 }
 #[test]
 fn aggregates_remain_sample_weighted_and_split_on_gaps() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let mut hub = init(&mut db);
     report(&mut db, &mut hub, 3, 1, 100);
     send(
@@ -155,7 +162,11 @@ fn aggregates_remain_sample_weighted_and_split_on_gaps() {
 }
 #[test]
 fn level_hysteresis_mute_expiry_and_replay() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let mut hub = init(&mut db);
     let mut rule = db.save_metric_rule("lab", policy(), 2).unwrap();
     assert!(matches!(
@@ -181,16 +192,12 @@ fn level_hysteresis_mute_expiry_and_replay() {
 }
 #[test]
 fn silence_deadline_and_recovery_survive_restart() {
-    let file = std::env::temp_dir().join(format!(
-        "iota-monitor-{}-{}.sqlite",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
     {
-        let mut db = SqliteSiteStore::open(&file).unwrap();
+        let mut db = PostgresSiteStore::from_client(fixture.client());
         let mut hub = init(&mut db);
         db.save_metric_rule(
             "lab",
@@ -211,7 +218,7 @@ fn silence_deadline_and_recovery_survive_restart() {
             false
         );
     }
-    let mut db = SqliteSiteStore::open(&file).unwrap();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let mut hub = db.load("lab").unwrap();
     db.tick_metric_rules("lab", 5010).unwrap();
     db.tick_metric_rules("lab", 5011).unwrap();
@@ -220,12 +227,14 @@ fn silence_deadline_and_recovery_survive_restart() {
     assert_eq!(journal["events"].as_array().unwrap().len(), 2);
     assert_eq!(journal["events"][1]["received_at_ms"], 5010);
     assert_eq!(journal["events"][0]["code"], "recovered");
-    drop(db);
-    std::fs::remove_file(file).unwrap();
 }
 #[test]
 fn receipt_dedup_and_expiring_destination_bound_leases() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let alert = SiteHealthAlert {
         site_id: "lab".into(),
         agent_id: "disk".into(),
@@ -239,10 +248,19 @@ fn receipt_dedup_and_expiring_destination_bound_leases() {
     assert_eq!(events["events"].as_array().unwrap().len(), 1);
     assert_eq!(events["events"][0]["occurred_at_ms"], 20);
     assert_eq!(events["events"][0]["received_at_ms"], 60);
+    let arrival = fixture.client().query_one(
+        "SELECT occurred,received,payload->>'code' FROM alert_arrivals WHERE site='lab' AND agent='disk'",
+        &[],
+    ).unwrap();
+    assert_eq!(arrival.get::<_, i64>(0), 20);
+    assert_eq!(arrival.get::<_, i64>(1), 60);
+    assert_eq!(arrival.get::<_, String>(2), "disk_low");
     let first = db.claim_metric("lab", 60).unwrap().unwrap();
     assert!(db.claim_metric("lab", 30059).unwrap().is_none());
     db.bind_metric_destination(Some("endpoint-two".into()));
     assert!(db.claim_metric("lab", 30060).unwrap().is_none());
+    drop(db);
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     db.bind_metric_destination(Some("endpoint-one".into()));
     let second = db.claim_metric("lab", 30060).unwrap().unwrap();
     assert_eq!(first.body, second.body);
@@ -256,7 +274,11 @@ fn receipt_dedup_and_expiring_destination_bound_leases() {
 
 #[test]
 fn deadline_precedes_reconnecting_report_even_when_timer_was_delayed() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let mut hub = init(&mut db);
     db.save_metric_rule(
         "lab",
@@ -289,4 +311,77 @@ fn deadline_precedes_reconnecting_report_even_when_timer_was_delayed() {
     assert_eq!(events["events"][1]["occurred_at_ms"], 15001);
     assert_eq!(events["events"][1]["received_at_ms"], 16002);
     assert_eq!(events["events"][0]["code"], "recovered");
+}
+
+#[test]
+fn suppressed_arrival_or_journal_insert_rolls_back_the_entire_receipt() {
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    db.init();
+    let mut store = PostgresSiteStore::from_client(db.client());
+    let mut sql = faults::client(&db);
+    let alert = SiteHealthAlert {
+        site_id: "lab".into(),
+        agent_id: "disk".into(),
+        code: "disk_recovered".into(),
+        occurred_at_ms: 4,
+    };
+    for table in ["alert_arrivals", "metric_journal"] {
+        sql.batch_execute(&format!(
+            "CREATE TRIGGER suppress BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION skip_write()"
+        )).unwrap();
+        assert!(store.append_health_alert_at(&alert, Some(7)).is_err());
+        assert!(store.list_health_alerts("lab").unwrap().is_empty());
+        for table in ["alert_arrivals", "metric_journal"] {
+            assert_eq!(
+                sql.query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                    .unwrap()
+                    .get::<_, i64>(0),
+                0
+            );
+        }
+        sql.batch_execute(&format!("DROP TRIGGER suppress ON {table}"))
+            .unwrap();
+    }
+    store.append_health_alert_at(&alert, Some(8)).unwrap();
+    let events = store.monitoring("lab", 0, 10, Some("disk")).unwrap();
+    assert_eq!(events["events"][0]["severity"], "recovery");
+    assert_eq!(events["events"][0]["received_at_ms"], 8);
+}
+
+#[test]
+fn creating_a_rule_requires_revision_zero_and_only_one_writer_can_claim_it() {
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    db.init();
+    let mut first = PostgresSiteStore::from_client(db.client());
+    let mut second = PostgresSiteStore::from_client(db.client());
+    let mut stale = policy();
+    stale.revision = 1;
+    assert!(matches!(
+        first.save_metric_rule("lab", stale, 0),
+        Err(StorageError::AlertConflict)
+    ));
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            barrier.wait();
+            second.save_metric_rule("lab", policy(), 1)
+        });
+        barrier.wait();
+        [
+            first.save_metric_rule("lab", policy(), 1),
+            worker.join().unwrap(),
+        ]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(StorageError::AlertConflict)))
+            .count(),
+        1
+    );
 }

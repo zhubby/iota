@@ -1,17 +1,17 @@
 //! IoTA command line. Replay, admin recovery and audit archives never contact devices.
 mod archive;
 mod recovery;
-use std::{env, error::Error, fs, net::SocketAddr, process::ExitCode, time::Duration};
+use std::{env, error::Error, fs, process::ExitCode, time::Duration};
 
 use iota_assistant::validate_answer;
 use iota_mqtt::{IOTA_MQTT_QOS, MqttConfig, MqttConnection, RumqttcConnection};
 use iota_protocol::{Message, TopicKind, decode, parse_topic, validate_topic_owner};
 use iota_runtime::{Cooling, Cursor, Event, Fan, Input};
-use iota_site_runtime::{HttpSection, SiteConfig, SiteProcess, SiteSection};
+use iota_site_runtime::SiteProcess;
 use serde::Deserialize;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "IoTA · offline simulator\nUsage: iota replay <scenario.json>\n       iota validate-answer <scenario.json> <answer.json>\n       IOTA_SITE_TOKEN=... iota serve <site.sqlite> <site-id> <bind-address>\n       iota serve --config site.toml (set token environment variables named in the configuration)\n       iota recover-admin --config FILE --actor-id ID --output NEW_FILE\n       iota archive-audit --config FILE --output NEW_FILE\n       iota verify-audit --input FILE\n       iota device-preflight --broker-url mqtts://host:8883 --site lab --device fan-01 --ca ca.pem [--client-cert cert.pem --client-key key.pem] [--username-env NAME --password-env NAME] [--timeout-ms 10000]";
+const USAGE: &str = "IoTA · offline simulator\nUsage: iota replay <scenario.json>\n       iota validate-answer <scenario.json> <answer.json>\n       iota serve --config site.toml (TimescaleDB URL and token environment variables come from the configuration)\n       iota recover-admin --config FILE --actor-id ID --output NEW_FILE\n       iota archive-audit --config FILE --output NEW_FILE\n       iota verify-audit --input FILE\n       iota device-preflight --broker-url mqtts://host:8883 --site lab --device fan-01 --ca ca.pem [--client-cert cert.pem --client-key key.pem] [--username-env NAME --password-env NAME] [--timeout-ms 10000]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,9 +168,6 @@ fn run() -> Result<()> {
         [action, ..] if action == "archive-audit" => archive::export(&args),
         [action, ..] if action == "verify-audit" => archive::verify(&args),
         [action, args @ ..] if action == "device-preflight" => device_preflight(args),
-        [action, database_path, site_id, bind_address] if action == "serve" => {
-            serve(database_path, site_id, bind_address)
-        }
         _ => Err(USAGE.into()),
     }
 }
@@ -277,34 +274,6 @@ fn device_preflight(args: &[std::ffi::OsString]) -> Result<()> {
     println!(
         "device-preflight passed manifest=true availability=true report=true ack={ack} command_published=false"
     );
-    Ok(())
-}
-
-fn serve(
-    database_path: &std::ffi::OsString,
-    site_id: &std::ffi::OsString,
-    bind: &std::ffi::OsString,
-) -> Result<()> {
-    let address: SocketAddr = bind.to_string_lossy().parse()?;
-    let config = SiteConfig {
-        site: SiteSection {
-            id: site_id.to_string_lossy().into_owned(),
-            database_path: database_path.into(),
-            database_backend: Default::default(),
-            database_url: None,
-            database_url_env: None,
-            database_url_file: None,
-        },
-        http: HttpSection {
-            bind: address,
-            token_env: "IOTA_SITE_TOKEN".to_owned(),
-            ..HttpSection::default()
-        },
-        ..SiteConfig::default()
-    };
-    let process = SiteProcess::new(config)?;
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(process.run())?;
     Ok(())
 }
 

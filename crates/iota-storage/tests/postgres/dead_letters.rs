@@ -1,14 +1,12 @@
 //! Notification delivery rounds, restart recovery and manual-release invariants.
-use super::{schema_objects, temporary_path};
-use iota_storage::{AuthPolicy, IncidentSeverity, SqliteSiteStore, StorageError};
-use rusqlite::Connection;
+use crate::{common, faults};
+use iota_storage::{AuthPolicy, IncidentSeverity, PostgresSiteStore, StorageError};
 use std::{
-    fs,
     sync::{Arc, Barrier},
     thread,
 };
 
-fn seed(db: &mut SqliteSiteStore, site: &str, at: u64, dest: &str) {
+fn seed(db: &mut PostgresSiteStore, site: &str, at: u64, dest: &str) {
     db.record_peer_failure_with_notification(
         site,
         None,
@@ -24,7 +22,11 @@ fn seed(db: &mut SqliteSiteStore, site: &str, at: u64, dest: &str) {
 
 #[test]
 fn automatic_budget_is_finite_and_a_new_round_has_its_own_backoff() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let target = "a".repeat(64);
     seed(&mut db, "lab", 1, &target);
     for limit in [0, 101] {
@@ -35,7 +37,12 @@ fn automatic_budget_is_finite_and_a_new_round_has_its_own_backoff() {
     }
     for at in [1, 5001, 15001, 35001, 75001] {
         let job = db
-            .claim_auth_notification("lab", &target, at)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &target,
+                at,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(job.is_final_attempt(), at == 75001);
@@ -61,9 +68,14 @@ fn automatic_budget_is_finite_and_a_new_round_has_its_own_backoff() {
         (0, 0, 0, 0, 0, None)
     );
     assert!(
-        db.claim_auth_notification("lab", &target, 10_000_000)
-            .unwrap()
-            .is_none()
+        db.claim_auth_notification_with_limit(
+            "lab",
+            &target,
+            10_000_000,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+        )
+        .unwrap()
+        .is_none()
     );
     let first = db
         .notification_dead_letters("lab", Some(&target), None, 10)
@@ -135,15 +147,24 @@ fn automatic_budget_is_finite_and_a_new_round_has_its_own_backoff() {
         ));
     }
     assert!(
-        db.claim_auth_notification("lab", &target, 90003)
-            .unwrap()
-            .is_none()
+        db.claim_auth_notification_with_limit(
+            "lab",
+            &target,
+            90003,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
 #[test]
 fn manual_retry_after_clock_rollback_cannot_predate_the_notification() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let dest = "d".repeat(64);
     seed(&mut db, "lab", 1000, &dest);
     let job = db
@@ -159,9 +180,14 @@ fn manual_retry_after_clock_rollback_cannot_predate_the_notification() {
     db.retry_notification("lab", id, Some(&dest), "retry", "ops", 1)
         .unwrap();
     assert!(
-        db.claim_auth_notification("lab", &dest, 999)
-            .unwrap()
-            .is_none()
+        db.claim_auth_notification_with_limit(
+            "lab",
+            &dest,
+            999,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+        )
+        .unwrap()
+        .is_none()
     );
     let job = db
         .claim_auth_notification_with_limit("lab", &dest, 1000, 1)
@@ -177,8 +203,11 @@ fn manual_retry_after_clock_rollback_cannot_predate_the_notification() {
 
 #[test]
 fn abandoned_final_lease_is_held_at_its_deadline_and_old_worker_cannot_settle_after_requeue() {
-    let path = temporary_path();
-    let mut db = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let dest = "b".repeat(64);
     seed(&mut db, "lab", 10, &dest);
     let stale = db
@@ -186,7 +215,7 @@ fn abandoned_final_lease_is_held_at_its_deadline_and_old_worker_cannot_settle_af
         .unwrap()
         .unwrap();
     drop(db);
-    let mut db = SqliteSiteStore::open(&path).unwrap();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     assert_eq!(db.expire_notification_leases("lab", 60009).unwrap(), 0);
     assert_eq!(db.expire_notification_leases("other", 60010).unwrap(), 0);
     let pending = db.security_status("lab", Some(&dest), 60010).unwrap().queue;
@@ -238,7 +267,7 @@ fn abandoned_final_lease_is_held_at_its_deadline_and_old_worker_cannot_settle_af
     assert!(db.finish_auth_notification(stale, false).is_err());
     db.finish_auth_notification(current, true).unwrap();
     drop(db);
-    let mut db = SqliteSiteStore::open(&path).unwrap();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     assert_eq!(
         db.retry_notification("lab", letter.id, None, "release", "ops", 1)
             .unwrap(),
@@ -257,18 +286,19 @@ fn abandoned_final_lease_is_held_at_its_deadline_and_old_worker_cannot_settle_af
         (event.recovered_at_ms, event.revision, event.occurrences),
         (Some(60014), 0, 1)
     );
-    drop(db);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn dead_letter_and_release_transactions_fail_closed_and_concurrent_operators_cannot_both_win() {
-    let path = temporary_path();
-    let mut db = SqliteSiteStore::open(&path).unwrap();
-    let conn = Connection::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
+    let mut conn = faults::client(&fixture);
     let dest = "c".repeat(64);
     seed(&mut db, "lab", 5, &dest);
-    conn.execute_batch("CREATE TRIGGER reject_hold BEFORE INSERT ON notification_dead_letters BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    conn.batch_execute("CREATE TRIGGER reject_hold BEFORE INSERT ON notification_dead_letters FOR EACH ROW EXECUTE FUNCTION skip_write();").unwrap();
     let job = db
         .claim_auth_notification_with_limit("lab", &dest, 5, 1)
         .unwrap()
@@ -288,8 +318,8 @@ fn dead_letter_and_release_transactions_fail_closed_and_concurrent_operators_can
             .len(),
         1
     );
-    conn.execute_batch("DROP TRIGGER reject_hold;
-        CREATE TRIGGER reject_retry BEFORE INSERT ON notification_retries BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    conn.batch_execute("DROP TRIGGER reject_hold ON notification_dead_letters;
+        CREATE TRIGGER reject_retry BEFORE INSERT ON notification_retries FOR EACH ROW EXECUTE FUNCTION skip_write();").unwrap();
     assert_eq!(db.expire_notification_leases("lab", 60005).unwrap(), 1);
     let held = db
         .notification_dead_letters("lab", Some(&dest), None, 1)
@@ -307,10 +337,11 @@ fn dead_letter_and_release_transactions_fail_closed_and_concurrent_operators_can
             .dead_letters,
         1
     );
-    conn.execute_batch("DROP TRIGGER reject_retry").unwrap();
+    conn.batch_execute("DROP TRIGGER reject_retry ON notification_retries")
+        .unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let workers = ["one", "two"].map(|actor| {
-        let mut db = SqliteSiteStore::open_for_recovery(&path).unwrap();
+        let mut db = PostgresSiteStore::from_client(fixture.client());
         let dest = dest.clone();
         let barrier = barrier.clone();
         thread::spawn(move || {
@@ -331,71 +362,9 @@ fn dead_letter_and_release_transactions_fail_closed_and_concurrent_operators_can
         for sql in [
             format!("DELETE FROM {table}"),
             format!("UPDATE {table} SET site_id=site_id"),
-            format!("INSERT OR REPLACE INTO {table} SELECT * FROM {table}"),
+            format!("INSERT INTO {table} SELECT * FROM {table}"),
         ] {
-            assert!(conn.execute_batch(&sql).is_err());
+            assert!(conn.batch_execute(&sql).is_err());
         }
     }
-    drop((db, conn));
-    fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn upgrade_preserves_v14_claims_and_rolls_back_all_new_outbox_columns() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    let dest = "f".repeat(64);
-    seed(&mut store, "lab", 20, &dest);
-    store
-        .claim_auth_notification("lab", &dest, 20)
-        .unwrap()
-        .unwrap();
-    drop(store);
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "DROP INDEX held_notifications;
-        DROP INDEX expiring_notifications;
-        DROP INDEX deliverable_notifications;
-        ALTER TABLE http_auth_notifications DROP COLUMN final_lease;
-        ALTER TABLE http_auth_notifications DROP COLUMN round_start;
-        ALTER TABLE http_auth_notifications DROP COLUMN dead_letter_id;
-        DROP TABLE notification_retries;
-        DROP TABLE notification_dead_letters;
-        UPDATE iota_schema SET version=14;
-        CREATE TRIGGER block_upgrade BEFORE UPDATE ON iota_schema BEGIN SELECT RAISE(IGNORE); END;",
-    )
-    .unwrap();
-    let before = schema_objects(&db);
-    assert!(SqliteSiteStore::open(&path).is_err());
-    assert_eq!(schema_objects(&db), before);
-    assert!(
-        db.prepare("SELECT final_lease FROM http_auth_notifications")
-            .is_err()
-    );
-    db.execute_batch("DROP TRIGGER block_upgrade").unwrap();
-    let store = SqliteSiteStore::open(&path).unwrap();
-    let queue = store
-        .security_status("lab", Some(&dest), 60019)
-        .unwrap()
-        .queue;
-    assert_eq!(
-        (queue.in_flight, queue.next_due_at_ms, queue.max_attempts),
-        (1, Some(60020), 1)
-    );
-    let job = store
-        .claim_auth_notification_with_limit("lab", &dest, 60020, 2)
-        .unwrap()
-        .unwrap();
-    assert!(job.is_final_attempt());
-    store.finish_auth_notification(job, false).unwrap();
-    assert_eq!(
-        store
-            .notification_dead_letters("lab", Some(&dest), None, 1)
-            .unwrap()
-            .items[0]
-            .attempts,
-        2
-    );
-    drop((store, db));
-    fs::remove_file(path).unwrap();
 }

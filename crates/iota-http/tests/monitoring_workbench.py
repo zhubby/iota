@@ -3,13 +3,12 @@ import json
 import math
 import os
 import secrets
-import tempfile
 import time
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from agent_workbench import login, site
+from agent_workbench import test_database, login, site
 
 
 def seed(conn):
@@ -32,9 +31,9 @@ def seed(conn):
         value = round(35 + 5*math.sin(index/8) + 2*math.cos(index/3.3), 2)
         records.append((now, "report", {"boot_id":boot,"seq":seq,"revision":1,"sampled_at_ms":now,
                                        "values":{"temperature":value,"fan_rpm":round(500+25*value)}}))
-    with conn:
-        conn.executemany("""INSERT INTO site_events(site_id,event_id,received_at_ms,kind,topic,payload)
-            VALUES('lab',?,?,?,?,?)""", [(i,t,k,'iota/v1/lab/sensor-01/'+k,json.dumps(p).encode())
+    with conn.transaction():
+        conn.cursor().executemany("""INSERT INTO site_events(site_id,event_id,received_at_ms,received_at,kind,topic,payload)
+            VALUES('lab',%s,%s,to_timestamp(%s / 1000.0),%s,%s,%s)""", [(i,t,t,k,'iota/v1/lab/sensor-01/'+k,json.dumps(p).encode())
                                           for i,(t,k,p) in enumerate(records,1)])
 
 
@@ -52,8 +51,7 @@ def inspect(page, name):
 
 def check(browser):
     users = {role:([role],secrets.token_hex(32),True) for role in ("admin","viewer")}
-    with tempfile.TemporaryDirectory() as tmp:
-        db = Path(tmp)/"local.sqlite"
+    with test_database() as db:
         with site(False, database=db, users=users) as (_, _, conn):
             seed(conn)
         with site(False, database=db, users=users) as (url, _, conn):

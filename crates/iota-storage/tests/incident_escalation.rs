@@ -1,10 +1,11 @@
 //! Security incident severity and deadlines use caller-supplied time only.
 
+mod common;
+#[path = "common/faults.rs"]
+mod faults;
 use std::{
-    path::PathBuf,
     sync::{Arc, Barrier},
     thread,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use iota_storage::{
@@ -13,25 +14,10 @@ use iota_storage::{
     AlertStatus::{Acknowledged, Open, Resolved},
     AuthPolicy,
     IncidentSeverity::{Critical, High, Warning},
-    PolicyRejection, SecurityIncident, SqliteSiteStore,
+    PolicyRejection, PostgresSiteStore, SecurityIncident,
 };
-use rusqlite::Connection;
 
-fn temporary_path() -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let count = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "iota-incident-{}-{nanos}-{count}.sqlite",
-        std::process::id()
-    ))
-}
-
-fn latest(store: &SqliteSiteStore) -> SecurityIncident {
+fn latest(store: &mut PostgresSiteStore) -> SecurityIncident {
     store
         .security_incidents("lab", None, None, 1)
         .unwrap()
@@ -50,7 +36,11 @@ fn action(action: AlertAction, expected_revision: u64) -> AlertChange {
 
 #[test]
 fn authentication_starts_its_clock_at_the_threshold_and_retries_do_not_move_it() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let policy = AuthPolicy {
         alert_threshold: 2,
         ..AuthPolicy::default()
@@ -58,7 +48,7 @@ fn authentication_starts_its_clock_at_the_threshold_and_retries_do_not_move_it()
     for at in [1, 5, 50] {
         store.record_peer_failure("lab", None, at, policy).unwrap();
     }
-    let incident = latest(&store);
+    let incident = latest(&mut store);
     assert_eq!(incident.severity, High);
     assert_eq!(incident.occurrences, 3);
     assert_eq!(incident.ack_due_at_ms, 300_005);
@@ -73,7 +63,7 @@ fn authentication_starts_its_clock_at_the_threshold_and_retries_do_not_move_it()
     for now in [300_005, 0, 100_000_000] {
         assert_eq!(store.escalate_security_incidents("lab", now).unwrap(), 0);
     }
-    let overdue = latest(&store);
+    let overdue = latest(&mut store);
     assert_eq!(overdue.escalated_at_ms, Some(300_005));
     assert_eq!(overdue.severity, Critical);
     assert_eq!((overdue.status, overdue.revision), (Open, 0));
@@ -88,12 +78,15 @@ fn authentication_starts_its_clock_at_the_threshold_and_retries_do_not_move_it()
 
 #[test]
 fn exact_deadline_actions_keep_both_misses_and_replays_leave_deadlines_unchanged() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     store
-        .record_policy_decision("lab", 50, 1, Err(PolicyRejection::InvalidConfig))
+        .record_policy_with_destination("lab", 50, 1, Err(PolicyRejection::InvalidConfig), None)
         .unwrap();
-    let incident = latest(&store);
+    let incident = latest(&mut store);
     assert_eq!(
         (incident.severity, incident.ack_due_at_ms),
         (Warning, 900_050)
@@ -106,30 +99,30 @@ fn exact_deadline_actions_keep_both_misses_and_replays_leave_deadlines_unchanged
     let receipt = store
         .handle_security_incident("lab", incident.id, &ack, "ops", 900_050)
         .unwrap();
-    let taken = latest(&store);
+    let taken = latest(&mut store);
     assert_eq!(taken.severity, High);
     assert_eq!(taken.status, Acknowledged);
     assert_eq!(taken.escalated_at_ms, Some(900_050));
     assert_eq!(taken.resolution_due_at_ms, Some(4_500_050));
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     assert_eq!(
         store
             .handle_security_incident("lab", incident.id, &ack, "ops", 950_000)
             .unwrap(),
         receipt
     );
-    assert_eq!(latest(&store), taken);
+    assert_eq!(latest(&mut store), taken);
     store
         .handle_security_incident("lab", incident.id, &action(Note, 1), "ops", 4_500_049)
         .unwrap();
-    let note = latest(&store);
+    let note = latest(&mut store);
     assert_eq!(note.resolution_due_at_ms, taken.resolution_due_at_ms);
     assert_eq!(note.resolution_escalated_at_ms, None);
     store
         .handle_security_incident("lab", incident.id, &action(Resolve, 2), "ops", 4_500_050)
         .unwrap();
-    let done = latest(&store);
+    let done = latest(&mut store);
     assert_eq!(
         (done.status, done.revision, done.severity),
         (Resolved, 3, Critical)
@@ -140,18 +133,20 @@ fn exact_deadline_actions_keep_both_misses_and_replays_leave_deadlines_unchanged
         store.escalate_security_incidents("lab", 9_000_000).unwrap(),
         0
     );
-    assert_eq!(latest(&store), done);
-    drop(store);
-    std::fs::remove_file(path).unwrap();
+    assert_eq!(latest(&mut store), done);
 }
 
 #[test]
 fn recovery_never_cancels_human_deadlines_and_resolution_cancels_pending_escalation() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     store.record_archive_result("lab", 100, false).unwrap();
     store.record_archive_result("lab", 300, false).unwrap();
     store.record_archive_result("lab", 500, true).unwrap();
-    let failed = latest(&store);
+    let failed = latest(&mut store);
     assert_eq!((failed.ack_due_at_ms, failed.severity), (300_100, High));
     store
         .handle_security_incident("lab", failed.id, &action(Acknowledge, 0), "ops", 300_099)
@@ -164,7 +159,7 @@ fn recovery_never_cancels_human_deadlines_and_resolution_cancels_pending_escalat
         store.escalate_security_incidents("lab", 3_900_099).unwrap(),
         1
     );
-    let overdue = latest(&store);
+    let overdue = latest(&mut store);
     assert_eq!(overdue.recovered_at_ms, Some(500));
     assert_eq!((overdue.severity, overdue.revision), (Critical, 1));
     assert_eq!(overdue.escalated_at_ms, None);
@@ -172,7 +167,7 @@ fn recovery_never_cancels_human_deadlines_and_resolution_cancels_pending_escalat
     store
         .record_archive_result("lab", 4_000_000, false)
         .unwrap();
-    let id = latest(&store).id;
+    let id = latest(&mut store).id;
     for (revision, kind) in [(0, Acknowledge), (1, Resolve)] {
         let mut operation = action(kind, revision);
         operation.request_id = format!("second-{revision}");
@@ -186,14 +181,18 @@ fn recovery_never_cancels_human_deadlines_and_resolution_cancels_pending_escalat
             .unwrap(),
         0
     );
-    let done = latest(&store);
+    let done = latest(&mut store);
     assert_eq!((done.status, done.severity), (Resolved, High));
     assert_eq!(done.resolution_escalated_at_ms, None);
 }
 
 #[test]
 fn dead_letter_urgency_is_distinct_from_timeout_and_filters_precede_pagination() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let destination = "d".repeat(64);
     store
         .record_peer_failure_with_notification(
@@ -212,7 +211,7 @@ fn dead_letter_urgency_is_distinct_from_timeout_and_filters_precede_pagination()
         .unwrap()
         .unwrap();
     store.finish_auth_notification(job, false).unwrap();
-    let held = latest(&store);
+    let held = latest(&mut store);
     assert_eq!(held.kind, "notification_failure");
     assert_eq!(held.severity, Critical);
     assert_eq!(held.ack_due_at_ms, 900_004);
@@ -220,7 +219,7 @@ fn dead_letter_urgency_is_distinct_from_timeout_and_filters_precede_pagination()
     store.record_archive_result("lab", 5, false).unwrap();
     store.record_archive_result("other", 5, false).unwrap();
     store
-        .record_policy_decision("lab", 6, 1, Err(PolicyRejection::InvalidConfig))
+        .record_policy_with_destination("lab", 6, 1, Err(PolicyRejection::InvalidConfig), None)
         .unwrap();
     assert_eq!(
         store.escalate_security_incidents("lab", 300_005).unwrap(),
@@ -234,7 +233,7 @@ fn dead_letter_urgency_is_distinct_from_timeout_and_filters_precede_pagination()
             .severity,
         High
     );
-    let filter = |flag, before| {
+    let mut filter = |flag, before| {
         store
             .security_incidents_filtered("lab", Some(Open), Some(Critical), Some(flag), before, 1)
             .unwrap()
@@ -258,23 +257,27 @@ fn dead_letter_urgency_is_distinct_from_timeout_and_filters_precede_pagination()
 
 #[test]
 fn concurrent_workers_apply_each_deadline_once_and_suppressed_writes_roll_back() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     store.record_archive_result("lab", 2, false).unwrap();
-    let id = latest(&store).id;
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER reject_escalation BEFORE UPDATE OF severity ON security_incidents BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let id = latest(&mut store).id;
+    let mut db = faults::client(&fixture);
+    db.batch_execute("CREATE TRIGGER reject_escalation BEFORE UPDATE OF severity ON security_incidents FOR EACH ROW EXECUTE FUNCTION skip_write();").unwrap();
     assert!(
         store
             .handle_security_incident("lab", id, &action(Acknowledge, 0), "ops", 300_002)
             .is_err()
     );
     assert!(store.escalate_security_incidents("lab", 300_002).is_err());
-    assert_eq!(latest(&store).revision, 0);
-    db.execute_batch("DROP TRIGGER reject_escalation").unwrap();
+    assert_eq!(latest(&mut store).revision, 0);
+    db.batch_execute("DROP TRIGGER reject_escalation ON security_incidents")
+        .unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let tasks = [0, 1].map(|_| {
-        let mut worker = SqliteSiteStore::open_for_recovery(&path).unwrap();
+        let mut worker = PostgresSiteStore::from_client(fixture.client());
         let barrier = barrier.clone();
         thread::spawn(move || {
             barrier.wait();
@@ -282,88 +285,10 @@ fn concurrent_workers_apply_each_deadline_once_and_suppressed_writes_roll_back()
         })
     });
     assert_eq!(tasks.map(|t| t.join().unwrap()).into_iter().sum::<u64>(), 1);
-    assert_eq!(latest(&store).escalated_at_ms, Some(300_002));
-    drop((db, store));
-    std::fs::remove_file(path).unwrap();
+    assert_eq!(latest(&mut store).escalated_at_ms, Some(300_002));
 }
 
-#[test]
-fn migration_recovers_deadlines_from_v14_evidence_without_writing_operator_history() {
-    let path = temporary_path();
-    drop(SqliteSiteStore::open(&path).unwrap());
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "DROP INDEX incident_due;
-         DROP TRIGGER incident_deadlines;
-         ALTER TABLE security_incidents DROP COLUMN next_escalation_at_ms;
-         ALTER TABLE security_incidents DROP COLUMN resolution_escalated_at_ms;
-         ALTER TABLE security_incidents DROP COLUMN resolution_due_at_ms;
-         ALTER TABLE security_incidents DROP COLUMN escalated_at_ms;
-         ALTER TABLE security_incidents DROP COLUMN ack_due_at_ms;
-         ALTER TABLE security_incidents DROP COLUMN severity;
-         INSERT INTO http_auth_history VALUES('lab',5,80,6,60,3,'[]',6);
-         INSERT INTO http_auth_notifications
-            (site_id,first_at_ms,destination,triggered_at_ms,due_at_ms,attempts)
-            VALUES('lab',5,lower(hex(zeroblob(32))),20,50,0);
-         INSERT INTO security_incidents(site_id,kind,reference,first_at_ms,last_at_ms,occurrences)
-            VALUES('lab','policy_rejected',42,70,70,1), ('lab','archive_failure',NULL,100,200,3);
-         INSERT INTO security_incident_audit VALUES
-            ('lab',2,1,'acknowledge','ops',900070,'ack',''),
-            ('lab',2,2,'resolve','ops',4500070,'resolved','reviewed'),
-            ('lab',3,1,'acknowledge','ops',300099,'on-time','');
-         UPDATE iota_schema SET version=14;
-         CREATE TRIGGER suppress_version BEFORE UPDATE ON iota_schema BEGIN SELECT RAISE(IGNORE); END;"
-    ).unwrap();
-    assert!(SqliteSiteStore::open(&path).is_err());
-    assert_eq!(
-        db.query_row("SELECT version FROM iota_schema", [], |row| row
-            .get::<_, i64>(0))
-            .unwrap(),
-        14
-    );
-    assert!(
-        db.prepare("SELECT severity FROM security_incidents")
-            .is_err()
-    );
-    db.execute_batch("DROP TRIGGER suppress_version").unwrap();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    let page = store.security_incidents("lab", None, None, 10).unwrap();
-    let [archive, policy, auth] = page.items.as_slice() else {
-        panic!("wrong migration count")
-    };
-    assert_eq!(auth.ack_due_at_ms, 300_020);
-    assert_eq!(
-        (policy.severity, policy.status, policy.revision),
-        (Critical, Resolved, 2)
-    );
-    assert_eq!(policy.escalated_at_ms, Some(900_070));
-    assert_eq!(policy.resolution_escalated_at_ms, Some(4_500_070));
-    assert_eq!(archive.ack_due_at_ms, 300_100);
-    assert_eq!(archive.escalated_at_ms, None);
-    assert_eq!(archive.resolution_due_at_ms, Some(3_900_099));
-    assert_eq!(
-        store.escalate_security_incidents("lab", 5_000_000).unwrap(),
-        2
-    );
-    drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    assert_eq!(
-        store.escalate_security_incidents("lab", 5_000_000).unwrap(),
-        0
-    );
-    assert_eq!(latest(&store).resolution_escalated_at_ms, Some(3_900_099));
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM security_incident_audit", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap(),
-        3
-    );
-    drop((db, store));
-    std::fs::remove_file(path).unwrap();
-}
-
-fn apply_policy(store: &mut SqliteSiteStore, at: u64, destination: &str, notify: bool) {
+fn apply_policy(store: &mut PostgresSiteStore, at: u64, destination: &str, notify: bool) {
     let summary = iota_storage::PolicySummary {
         window_secs: 60,
         alert_threshold: 1,
@@ -402,10 +327,13 @@ fn apply_policy(store: &mut SqliteSiteStore, at: u64, destination: &str, notify:
 
 #[test]
 fn reload_settles_old_deadlines_and_pauses_only_the_original_escalations() {
-    let path = temporary_path();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
     let a = "a".repeat(64);
     let b = "b".repeat(64);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     apply_policy(&mut store, 1, &a, true);
     store
         .record_peer_failure_with_notification(
@@ -428,43 +356,68 @@ fn reload_settles_old_deadlines_and_pauses_only_the_original_escalations() {
     let queue = store.security_status("lab", Some(&a), 1010).unwrap().queue;
     assert_eq!((queue.total, queue.due, queue.paused), (3, 1, 2));
     let ordinary = store
-        .claim_auth_notification("lab", &a, 1010)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &a,
+            1010,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     assert!(ordinary.escalation().is_none());
     store.finish_auth_notification(ordinary, true).unwrap();
     assert!(
         store
-            .claim_auth_notification("lab", &a, 1010)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &a,
+                1010,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     store
-        .record_policy_decision("lab", 1020, 2, Err(PolicyRejection::InvalidConfig))
+        .record_policy_with_destination("lab", 1020, 2, Err(PolicyRejection::InvalidConfig), None)
         .unwrap();
     // A deadline elapsed while paused is recorded locally only.
     apply_policy(&mut store, 3021, &b, true);
-    assert_eq!(latest(&store).escalated_at_ms, Some(3020));
+    assert_eq!(latest(&mut store).escalated_at_ms, Some(3020));
     assert!(
         store
-            .claim_auth_notification("lab", &b, 3021)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &b,
+                3021,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .claim_auth_notification("lab", &a, 3021)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &a,
+                3021,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .claim_auth_notification("other", &a, 3021)
+            .claim_auth_notification_with_limit(
+                "other",
+                &a,
+                3021,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     apply_policy(&mut store, 3022, &a, true);
     assert_eq!(store.escalate_security_incidents("lab", 3022).unwrap(), 0);
     let first = store
@@ -472,7 +425,12 @@ fn reload_settles_old_deadlines_and_pauses_only_the_original_escalations() {
         .unwrap()
         .unwrap();
     let second = store
-        .claim_auth_notification("lab", &a, 3022)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &a,
+            3022,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     assert_ne!(
@@ -499,25 +457,26 @@ fn reload_settles_old_deadlines_and_pauses_only_the_original_escalations() {
             .len(),
         3
     );
-    drop(store);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn escalation_queue_and_immutable_evidence_commit_with_the_deadline() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let dest = "a".repeat(64);
     apply_policy(&mut store, 1, &dest, true);
     store.record_archive_result("lab", 2, false).unwrap();
-    let db = Connection::open(&path).unwrap();
+    let mut db = faults::client(&fixture);
     for table in ["security_escalation_events", "http_auth_notifications"] {
-        db.execute_batch(&format!(
-            "CREATE TRIGGER suppress BEFORE INSERT ON {table} BEGIN SELECT RAISE(IGNORE); END;"
+        db.batch_execute(&format!(
+            "CREATE TRIGGER suppress BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION skip_write();"
         ))
         .unwrap();
         assert!(store.escalate_security_incidents("lab", 1002).is_err());
-        assert_eq!(latest(&store).escalated_at_ms, None);
+        assert_eq!(latest(&mut store).escalated_at_ms, None);
         assert_eq!(
             store
                 .security_status("lab", Some(&dest), 1002)
@@ -527,34 +486,43 @@ fn escalation_queue_and_immutable_evidence_commit_with_the_deadline() {
             0
         );
         assert_eq!(
-            db.query_row("SELECT count(*) FROM security_escalation_events", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            db.query_one("SELECT count(*) FROM security_escalation_events", &[])
+                .unwrap()
+                .get::<_, i64>(0),
             0
         );
-        db.execute_batch("DROP TRIGGER suppress").unwrap();
+        db.batch_execute(&format!("DROP TRIGGER suppress ON {table}"))
+            .unwrap();
     }
     assert_eq!(store.escalate_security_incidents("lab", 1002).unwrap(), 1);
     let job = store
-        .claim_auth_notification("lab", &dest, 1002)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &dest,
+            1002,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     store.finish_auth_notification(job, true).unwrap();
     assert_eq!(store.escalate_security_incidents("lab", 5000).unwrap(), 0);
     assert!(
         store
-            .claim_auth_notification("lab", &dest, 5000)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &dest,
+                5000,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     for sql in [
         "UPDATE security_escalation_events SET delivered_at_ms=2000",
         "UPDATE security_escalation_events SET severity='high'",
-        "INSERT OR REPLACE INTO security_escalation_events SELECT * FROM security_escalation_events",
+        "INSERT INTO security_escalation_events SELECT * FROM security_escalation_events",
         "DELETE FROM security_escalation_events",
     ] {
-        assert!(db.execute(sql, []).is_err(), "{sql}");
+        assert!(db.execute(sql, &[]).is_err(), "{sql}");
     }
-    drop((db, store));
-    std::fs::remove_file(path).unwrap();
 }

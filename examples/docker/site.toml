@@ -1,6 +1,5 @@
 [site]
 id = "lab"
-database_backend = "timescaledb"
 database_url_file = "/run/secrets/timescaledb_url"
 
 [http]

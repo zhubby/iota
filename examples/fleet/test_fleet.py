@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+import psycopg
+
 from fleet import Device, arch, openssl, package
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,11 +67,19 @@ class FleetTest(unittest.TestCase):
             .replace('roles = ["operator"]', 'roles = ["admin"]')
         )
         (self.dir / "site.toml").write_text(config)
+        url = os.environ["IOTA_TIMESCALE_TEST_URL"]
+        owner = self.enterContext(psycopg.connect(url, autocommit=True))
+        schema = "iota_test_fleet_" + secrets.token_hex(12)
+        owner.execute(f"CREATE SCHEMA {schema}")
+        self.addCleanup(owner.execute, f"DROP SCHEMA {schema} CASCADE")
+        separator = "&" if "?" in url else "?"
+        self.database = f"{url}{separator}options=-csearch_path%3D{schema},public"
         self.start()
 
     def start(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("IOTA_")}
         env.update(
+            IOTA_TIMESCALE_URL=self.database,
             IOTA_HTTP_ALICE_TOKEN=self.admin,
             IOTA_HTTP_BOB_TOKEN=self.viewer,
             IOTA_HTTP_CHEN_TOKEN=secrets.token_hex(32),

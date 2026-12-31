@@ -8,18 +8,18 @@ TimescaleDB 只负责 PostgreSQL 的时序扩展能力。账号、会话、审�
 
 ## 当前代码边界
 
-`iota-storage` 目前是 SQLite 专用适配器。`SqliteSiteStore` 及其 17 个模块直接使用 `rusqlite::Connection`、`Transaction`、`Row`、SQLite 参数占位符和 SQLite 方言。`SiteService`、站点运行时、归档、恢复和运维演练也直接接收数据库路径。因此只增加一个 TimescaleDB 容器或只替换历史查询会留下混用存储，不能作为数据库切换完成的证据。
+站点通过 `PostgresSiteStore` 读写 PostgreSQL/TimescaleDB，连接或初始化失败时拒绝启动。空库初始化会创建 schema 版本单例、事件身份约束、控制面表和四张 hypertable，并回读扩展、版本、对象和时间列。生产代码中已移除 `SqliteSiteStore`，归档和管理员恢复中的 SQLite 入口已删除。
 
-当前已落地 TimescaleDB 空库 foundation。它完成连接串校验、凭据脱敏、schema 版本单例、事件身份约束、四张时序表的 hypertable 初始化和健康回读。`SiteService` 尚未切换到 PostgreSQL 存储接口，选择 `database_backend = "timescaledb"` 时，站点会完成数据库健康检查后以明确的“完整存储适配器未完成”错误停止，绝不会回退到 SQLite。这个状态用于阻止半迁移部署。
+[管理员恢复](http-access.md#管理员恢复)与[手工归档](http-access.md#审计归档)只接受现有的 TimescaleDB。配置文件须显式指定 `site.id` 和唯一的数据库 URL 来源。两条命令忽略 `IOTA_CONFIG_*` 覆盖，数据库校验失败时停止，不初始化、迁移或修复数据库。
 
 ## 目标结构
 
 1. 新增 PostgreSQL 存储适配器，公共方法与 `SiteService` 现有调用保持一致。
-2. 站点配置使用 `site.database_url`。连接串只来自受限环境变量或 Docker secret，不写入仓库和日志。
-3. PostgreSQL 适配器在空数据库上初始化版本表和全部业务表。当前 foundation 只初始化核心事件、发件箱、流程游标/运行、主机告警和时序表，完整业务表仍待 T2 迁移。初始化失败时站点拒绝启动，不回退到 SQLite。
+2. 站点配置在 `site.database_url`、`site.database_url_env`、`site.database_url_file` 中选一项。部署时用受限环境变量或凭据文件，连接串不写入仓库和日志。
+3. PostgreSQL 适配器在空数据库上初始化版本表和全部业务表。当前 foundation 已初始化控制面表、核心事件、发件箱、流程游标/运行、主机告警和时序表，所有业务读写由 PostgreSQL 适配器承接。初始化失败时站点拒绝启动，不回退到 SQLite。
 4. `site_events`、遥测样本、`alert_arrivals` 和 `metric_journal` 创建 hypertable。普通控制面表使用 PostgreSQL 主键、外键、唯一约束和索引。
 5. 可靠投递语义保持不变。事件、发件箱、告警去重、租约、死信和回执必须在同一 PostgreSQL 事务边界内提交。
-6. SQLite 代码在 PostgreSQL 适配器稳定前保留为测试和恢复工具。生产运行路径切换后不再打开 SQLite 文件。
+6. 已将离线契约测试迁到可销毁的 TimescaleDB 或纯内存领域输入，并移除 SQLite 代码和依赖。
 
 ## SQL 迁移规则
 
@@ -48,6 +48,14 @@ TimescaleDB 扩展、hypertable 和 retention policy 的创建属于数据库初
 - 明确只读查询、写事务和恢复连接的边界。
 - 保留事件 ID 连续性、幂等键、乐观修订、租约和死信的行为测试。
 
+**T1 状态**　已完成主要站点服务调用面的 `SiteStore` 契约。契约不暴露
+`rusqlite::Connection`、SQL 参数或事务类型，写入由适配器持有事务边界，时间由调用方传入。
+事件投影、告警、草稿和审批、账号会话、安全事件、Agent 配置、遥测、指标、发件箱、流程游标和运行记录
+都通过该接口访问。Linux 设备登记与升级也通过相同契约的领域方法进入，`SiteService` 不再把 SQLite 连接
+泄漏给 fleet 调用方。
+
+[存储契约测试](../crates/iota-storage/tests/backend_contract.rs)通过 `dyn SiteStore` 验证告警入库和事件检查点。检查点覆盖事件、outbox、游标和运行记录的共同提交，并覆盖校验失败时的整体回滚。此前的离线契约夹具已迁移到 TimescaleDB。管理员恢复使用独立的 `AdminRecovery`，无需常规站点服务或事件重放。
+
 ### T2 PostgreSQL 空库适配器
 
 - 增加 Rust PostgreSQL 客户端和连接配置校验。
@@ -55,29 +63,74 @@ TimescaleDB 扩展、hypertable 和 retention policy 的创建属于数据库初
 - 迁移核心事件、在线状态、遥测和发件箱路径。
 - 迁移账号、会话、审批、草稿、告警、安全审计、值班和设备升级路径。
 
+**T2 空库适配器状态**　已完成 PostgreSQL/TimescaleDB 空库初始化。单个事务创建完整控制面表、普通索引、账号与会话视图，以及事件、遥测、告警到达和指标日志四张 hypertable。启动前拒绝缺少 TimescaleDB 扩展、错误或未来 schema 版本，初始化后回读表、视图、关键列、索引、扩展版本和 hypertable 时间列。连接 URL 的 Debug 输出保持脱敏，初始化失败不会回退 SQLite。
+
+**T2 核心切片状态**　已增加 PostgreSQL 核心事件、站点投影恢复、命令 outbox claim/租约恢复/完成状态、流程游标和运行记录读写，以及事件、outbox、游标和运行记录的原子检查点适配器。事件 ID 连续性、站点隔离、ACK 回执、游标和运行记录边界回退均在适配器事务边界内校验。在线状态继续以 `site_events` 的 availability 事件为唯一事实来源，已迁移确认设备的高水位校验和站点隔离写入。历史遥测查询已迁移到 PostgreSQL 事件日志，复刻 report/availability 的时间窗口、连接代次、序号断档、布尔数值转换和聚合分段语义。
+
+本轮没有启用第二份 `telemetry_samples` 写模型，避免事件日志与时序样本双写漂移。指标规则、指标投递、账号、会话、审批、草稿、告警、安全审计和 fleet 等控制面方法已经有 PostgreSQL 适配器实现，已通过真实数据库上的契约、站点隔离、重复请求、并发冲突和重启恢复验收。
+
+### T2 归档和管理员恢复
+
+- 手工与自动归档在独立 PostgreSQL 连接中打开 `REPEATABLE READ READ ONLY` 事务。在同一快照中校验扩展、schema 和 hypertable，按站点分批读取操作、认证窗口、策略、排班和事件历史。新快照使用 JSONL 版本 1、2、5 或 6，数据库 schema 版本单独记录。`verify-audit` 仍可离线校验版本 1 至 6。
+- Unix 在线管理站点可显式配置 `[http.audit_archive]`，默认关闭。自动归档沿用进程启动时解析的 URL，按本站最近一次有效自动快照安排轮换。成功生成并校验新快照后才清理合格旧副本。归档状态和故障事件在同一写事务更新，系统恢复与人工处置独立记录。
+- `recover-admin` 只为已启用的管理员换发令牌。提交前复核身份和账号修订，凭据摘要、有效期和操作审计原子提交。旧 SQLite 文件演练工具已移除。`iota-ops::RecoveryBundle` 仅做内存中的隔离恢复校验。隔离 TimescaleDB 整库 `pg_dump`/恢复已回读 schema 版本、扩展和 hypertable。生产备份策略仍需按现场 RPO/RTO 单独确定。
+
+**已验证范围**　在隔离的 PostgreSQL 16、TimescaleDB 2.17.2 上，[归档测试](../crates/iota/tests/audit_archive.rs)覆盖跨站隔离、跨批次读取、轮换和旧格式校验，[恢复测试](../crates/iota/tests/admin_recovery.rs)覆盖旧会话失效、修订冲突、审计回滚和恢复记录导出，[归档状态测试](../crates/iota-storage/tests/postgres_archive.rs)覆盖并发失败、重新连接、恢复及写入回滚。[Unix 站点进程测试](../crates/iota/tests/security_process.rs)验证了归档目录被锁时的重复失败、人工确认后自动恢复、策略审计写入失败时拒绝重载和启动，以及按保留上限轮换。进程运行中替换 URL 文件不会重定向归档。重启时已有快照未到期，检查会保留上次故障状态。
+
+### T2 站点进程与安全通知
+
+原先忽略的 8 项进程测试已在隔离的 PostgreSQL 16、TimescaleDB 2.17.2 上通过。每项测试使用独立 schema，重启后的进程重新连接同一份数据。
+
+- [账号与启动测试](../crates/iota-site-runtime/tests/http_users.rs)的 4 项用例覆盖凭据预检、受管 Broker 子进程的环境隔离、账号仅引导一次和重启后禁止降级。拒绝路径使用无效 URL 和旧配置文本，验证站点在导入账号前就会拒绝它。
+- [安全进程测试](../crates/iota/tests/security_process.rs)的 3 项用例验证热重载、来源限流、重启补发、死信人工重试及确认和结案两阶段的独立投递。接收端使用本机回环 Webhook。
+- [Linux Agent 进程测试](../crates/iota/tests/linux_agent_process.rs)验证缺少 Agent socket 时站点仍存活、数据库正常、就绪探针返回 503，进程收到 SIGTERM 后正常退出。重新打开数据库后只读到一条启动告警，没有设备事件。
+
+普通认证通知按站点和认证窗口去重，升级通知按站点、事件和阶段去重。站点启动时若发现早期 PostgreSQL schema 版本 1 的旧队列唯一约束，会在初始化事务内替换约束并补齐认证窗口关联。版本号保持为 1。归档和管理员恢复不会改表。[认证窗口测试](../crates/iota-storage/tests/postgres_auth.rs)覆盖重复初始化、租约与死信保留、并发计数和失败回滚。[投递测试](../crates/iota-storage/tests/postgres_notifications.rs)与[升级测试](../crates/iota-storage/tests/postgres_escalation.rs)覆盖过期租约、并发重试、原截止时间、禁用后的暂停计数和分阶段回执。
+
+部分归档测试仍预置复杂事件。本批只验证本机软件行为，生产部署、数据库整库恢复和实板链路仍需单独验收。通过 `IOTA_TIMESCALE_TEST_URL` 选择可销毁的测试库，未设置时跳过真实数据库操作。运行方式见 [README](../README.md#开发验证)。
+
+### T2 站点服务测试夹具
+
+站点服务层原先使用 SQLite 文件或内存库的 23 项测试已迁移到真实 TimescaleDB。每个测试创建独立 schema，重启场景复用同一 schema，站点隔离场景复用同一数据库中的不同站点，发布并发测试使用两个 PostgreSQL 连接。没有配置 `IOTA_TIMESCALE_TEST_URL` 时，这些用例按测试约定直接返回。
+
+- [服务契约测试](../crates/iota-site-service/tests/service.rs)的 22 项用例覆盖设备帧边界、事件恢复、outbox 交接、流程游标、草稿与审批幂等、审批撤销、重启恢复、并发发布、主机告警分页、操作记录和账号隔离。
+- [Agent 配置测试](../crates/iota-site-service/tests/configuration.rs)覆盖配置代次、重复报告、租约超时、结果回读、重启恢复和连接换代。
+- PostgreSQL 发布事务锁定审批记录，竞争发布者得到统一的 `ApprovalAlreadyConsumed` 领域错误。草稿内容按 JSON 语义判断幂等重放，保留首次更新时间。主机健康告警的毫秒字段仍以 `BIGINT` 保留，辅助 `TIMESTAMPTZ` 只使用数据库支持的范围，避免虚拟时间边界溢出。
+
+这批测试不再创建服务层 SQLite 夹具。生产装配和测试夹具均只使用 TimescaleDB，旧配置只保留拒绝路径测试。
+
+### 最终收敛为 TimescaleDB 唯一后端
+
+1. **真实数据库验收已完成。** 已按下表验证各控制面的站点隔离、重复请求、并发冲突与重启恢复，覆盖设备协议以外的 HTTP 进程与后台任务。
+2. **剩余夹具已迁移。** HTTP、运行时、存储和站点服务测试均使用独立 TimescaleDB schema 或纯领域输入。
+3. **收敛已完成。** `rusqlite`、`SqliteSiteStore`、旧文件和内存库工厂、SQLite schema 迁移代码和专用测试目录均已移除。离线回放继续使用纯内存和场景文件。
+
+最终切换的必要证据包括空库初始化回读、全部 `SiteStore` 方法契约测试、跨站点和并发边界测试、数据库与站点重启恢复、`/readyz` 只在 PostgreSQL 就绪时成功，以及静态扫描确认生产目标不存在 SQLite 构造和回退分支。SQLite 旧文件可以作为人工回滚备份保留，但它不再是 IoTA 可运行的数据库后端，也不导入新库。
+
+建议按以下批次安排真实 TimescaleDB 验收。每批完成后先让服务层通过同一份契约测试，再进入下一批。代码层面不再新增 SQLite 回退路径。
+
+| 批次 | 领域范围 | 主要方法 | 必须补的证据 |
+|---|---|---|---|
+| A | 主机告警、草稿、审批和活动流程 | `append_health_alert*`、`list_health_alerts`、`save_draft*`、`*approval_audit`、`publish_*`、`revoke_approval`、`active_flow` | 重复请求、修订冲突、发布单次消费、站点隔离、事务回滚和重启恢复 |
+| B | 账号、会话、认证和安全策略 | `has_accounts`、`account*`、`initialize_accounts`、`change_account`、`ensure_token_expiry`、`create_session`、`session*`、`revoke_session`、`auth_*`、`security_status`、`policy_audit` | 令牌撤销、管理员可用性、来源限流、并发修订、审计不可写时 fail closed |
+| C | Agent 配置、通知、值班和安全事件 | `agent_configuration*`、`notification_dead_letters`、`retry_notification`、`on_call_actors`、`incident_*`、`duty_*`、`personal_notifications*`、`security_incident*` | 租约恢复、死信重试、分派冲突、超时升级、通知与事件同事务提交 |
+| D | 指标、操作审计和流程运行控制 | `bind_metric_destination`、`save_metric_rule`、`tick_metric_rules`、`monitoring`、`claim_metric`、`finish_metric`、`begin_operation`、`finish_operation`、`operations`、`set_flow_paused`、`live_flows`、`released_flow` | 规则时间边界、投递租约、操作结果未知、暂停恢复和审计关联 |
+| E | 设备 fleet 与升级 | `fleet_view`、`fleet_manage`、`fleet_store_verified`、`fleet_can_activate`、`fleet_activate`、`fleet_verification_key`、`fleet_device_action` | 证书/包校验、重复激活、跨设备写入拒绝、并发激活和恢复回读 |
+
+
 ### T3 Timescale 能力
 
-- 将时序表转换为 hypertable，时间列使用接收时间或事件时间，具体列在表契约中固定。
-- 为站点、设备、点位建立查询索引。
-- 增加历史窗口查询和连续聚合测试。聚合结果只能用于展示，规则判断仍使用完整有效采样。
-- 增加 retention policy 前的备份与回读检查。开发环境默认不启用会删除数据的策略。
+**已完成代码实现与隔离验收。** 四张时序表使用固定时间列建立 hypertable，并配置站点、设备和点位查询索引。历史窗口边界、连续聚合、迟到样本刷新和空窗口行为已在隔离 TimescaleDB 中验证。聚合结果只用于展示，规则判断继续使用完整有效采样。未启用会删除数据的 retention policy，启用前仍需单独确定保留周期和恢复目标。
 
 ### T4 配置与部署
 
-- `site.database_path` 改为 `site.database_url`，旧配置明确报错，避免误打开 SQLite。
-- Docker Compose 增加 TimescaleDB 服务、健康检查、持久化卷和站点依赖关系。
-- 数据库端口只加入 Docker 网络或 Tailscale 私网，不暴露公网。
-- 数据库凭据使用 secret 或受限环境变量，站点日志只记录脱敏连接目标。
+**已完成代码与部署示例。** `site.database_path` 已删除并在配置解析时明确拒绝，站点只接受 `database_url`、`database_url_env` 或 `database_url_file`。Docker Compose、健康检查、持久化卷、站点依赖关系和 secret 文件示例均指向 TimescaleDB。数据库仅加入内部网络或 Tailscale 私网，凭据通过受限环境变量或文件注入，日志保持连接目标脱敏。生产主机的网络策略、凭据轮换和 supervisor 回读仍需现场验收。
 
 ### T5 空库切换验收
 
-- 停止旧站点后备份 SQLite，并记录文件校验和。备份保留到新库稳定完成回滚窗口。
-- 创建新的 TimescaleDB volume 和空数据库，不执行 SQLite 导入。
-- 启动站点，回读 `/healthz`、`/readyz` 和 schema 版本。
-- 通过 MQTT 接收 Q8B 温度、磁盘和告警报文，验证事件、告警去重、发件箱和回执。
-- 重启数据库和站点，确认事件投影、outbox 租约、告警死信和账号状态恢复。
-- 通过 Tailscale 工作台查询设备、历史趋势、告警处理和审计记录。
-- 将 SQLite 旧库与新库明确标记为不同数据集，报告中不得声称完成历史数据迁移。
+**已完成隔离切换与恢复验收。** 在隔离 PostgreSQL 16/TimescaleDB 2.17.2 容器中创建空库并由站点初始化，已回读 `/healthz`、`/readyz`、schema 版本、扩展和四张 hypertable。站点、HTTP、运行时、归档、恢复和存储契约测试覆盖重启、并发、租约、死信、账号状态和站点隔离。整库 `pg_dump`/恢复在禁止外发命令的隔离环境完成并回读 schema、扩展和 hypertable。旧 SQLite 文件未导入，已明确标记为独立历史数据集。
+
+生产切换仍需现场按 RPO/RTO 执行备份保留、数据库与站点重启、真实 MQTT/Q8B 链路和 Tailscale 工作台回读。不得把隔离验收报告表述为生产部署或历史数据迁移。
 
 ## 验收矩阵
 
@@ -90,11 +143,11 @@ TimescaleDB 扩展、hypertable 和 retention policy 的创建属于数据库初
 | 控制面 | 账号、会话、草稿、审批、发布和操作审计重启恢复 |
 | 时序查询 | 站点/设备/点位过滤、窗口边界、空窗口、聚合精度和索引计划 |
 | 部署 | Docker healthcheck、站点 readiness、Tailscale 工作台访问和数据库网络隔离 |
-| 回滚 | 旧 SQLite 备份可独立打开，新站点停止后可恢复旧运行路径 |
+| 回滚 | 在禁止外发命令的隔离环境中验证 TimescaleDB 备份恢复。旧 SQLite 文件另行封存，当前程序不读取 |
 
 ## 未完成项和限制
 
 - 旧 SQLite 数据不会出现在新的 TimescaleDB 中，历史图表从切换时间开始重新积累。
-- PostgreSQL 适配器完成前，不能把 TimescaleDB 容器启动、`pg_isready` 或 foundation 健康回读通过当作 IoTA 已切换。
+- TimescaleDB 容器启动、`pg_isready` 或空库健康回读通过只能说明基础服务可用，生产切换还需验证站点和设备链路。
 - TimescaleDB 的压缩、列存和 retention policy 暂不默认启用，待采样保留周期、恢复目标和备份策略确定后单独验收。
 - 本方案不改变 MQTT 传输协议，也不让数据库承担设备控制或板端保护逻辑。

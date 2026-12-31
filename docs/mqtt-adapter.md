@@ -8,7 +8,7 @@
 - 只订阅 `iota/v1/{site_id}/{device_id}/{manifest|availability|report|ack}`。设备集合为空时使用站点内的单层通配符，收到的主题仍会再次做站点和设备授权。
 - 订阅和发布固定使用 QoS 1，也就是 `AtLeastOnce`。重复投递交给设备契约的幂等和会话游标处理。
 - `manifest` 可以是 retained 消息。`availability`、`report`、`ack` 和 `command` 的 retained 消息会拒绝。命令永远只允许出站。
-- 通过 `AdapterFrame::decode` 和 `AdapterContract::ingest_from_source` 后才产生 `IngressFrame`。调用方可以把其中的原始已校验帧交给 `SiteService::ingest_adapter_frame`，再由 SQLite 事务提交站点事件。
+- 通过 `AdapterFrame::decode` 和 `AdapterContract::ingest_from_source` 后才产生 `IngressFrame`。调用方可以把其中的原始已校验帧交给 `SiteService::ingest_adapter_frame`，再由 PostgreSQL 事务提交站点事件。
 - 首次连接、重连和停止状态都有明确的生命周期。重连会重新安装全部订阅，保留既有设备契约，因此旧会话、重复报告和乱序报告继续按原规则拒绝。
 - publish 的 `Accepted`、`Uncertain` 和 `Rejected` 只描述 Broker 客户端交接结果。设备是否执行仍要由 ACK、读回和效果验证证明。
 - `RumqttcConnection::connect` 会轮询事件循环并等待 `ConnAck`，`subscribe` 会等待 QoS 1 `SubAck`。握手期间收到的发布暂存到连接对象中，交给后续 `receive`，避免把连接建立误报为设备上线。
@@ -33,7 +33,7 @@
 
 ## 当前实现与待验收边界
 
-站点级进程装配、配置文件加载和真实 MQTT 接收循环现在由 `iota-site-runtime` 提供。启用 MQTT 后，专用 worker 通过同一 `SharedSiteService` 将 `manifest`、`availability`、`report` 和 `ack` 写入 SQLite，并按周期领取、发布和收敛发件箱状态。设备只有完成清单、上线和至少一份有效报告后才允许领取的命令继续发送。持久化失败会停止 worker 并让 readiness 失败，避免适配器内存状态和 SQLite 分叉。配置文件只保存凭据环境变量名，`IOTA_CONFIG_*` 可覆盖非敏感部署值。`iota-site-runtime/tests/mqtt_runtime.rs` 已用本地 `rumqttd` 验证 ConnAck、设备上线、报告摄取、命令实际到达设备、ACK 和读回入账。
+站点级进程装配、配置文件加载和真实 MQTT 接收循环现在由 `iota-site-runtime` 提供。启用 MQTT 后，专用 worker 通过同一 `SharedSiteService` 将 `manifest`、`availability`、`report` 和 `ack` 写入 TimescaleDB，并按周期领取、发布和收敛发件箱状态。设备只有完成清单、上线和至少一份有效报告后才允许领取的命令继续发送。持久化失败会停止 worker 并让 readiness 失败，避免适配器内存状态和已提交事件分叉。[站点示例](../examples/site.toml)只保存凭据环境变量名，`IOTA_CONFIG_*` 可覆盖非敏感部署值。[站点运行时测试](../crates/iota-site-runtime/tests/mqtt_runtime.rs)使用 `IOTA_TIMESCALE_TEST_URL` 指向的隔离测试库和本地 `rumqttd` 验证 ConnAck、设备上线、报告摄取、命令实际到达设备、ACK 和读回入账。
 
 MQTT 客户端的服务端 TLS 证书链和 hostname 校验、环境变量凭据轮换、TLS 文件轮换以及本地轮换重连测试已经完成。`rumqttd` 的 `verify-client-cert` 已启用，站点 Broker 配置支持 `require_client_certificate`，集成测试覆盖缺少客户端证书失败和提供受信客户端证书成功。`iota-broker` 可以生成 Mosquitto 风格的 ACL 文件和完整外部配置，配置强制 `allow_anonymous false`，可选 `password_file` 和 `crlfile`，并在 `external_require_client_certificate = true` 时要求客户端证书和 CA。`external_use_identity_as_username` 默认启用，要求 ACL username 与部署 PKI 的证书身份一致。关闭该映射时必须显式提供 `external_password_file`。`rumqttd 0.20` 只提供连接认证，不能执行通用 per-topic ACL，因此站点配置禁止把外部配置和嵌入 `rumqttd` 同时启用。本机进程测试已覆盖外部 Broker 配置加载回读、ACL/mTLS/CRL 行为和模拟设备只读联调。
 
@@ -42,7 +42,7 @@ MQTT 客户端的服务端 TLS 证书链和 hostname 校验、环境变量凭据
 
 ## 站点运行时边界
 
-`iota serve --config examples/site.toml` 负责打开站点 SQLite、绑定 HTTP、按配置启动嵌入式 `rumqttd` 并暴露 `/healthz` 与 `/readyz`。关闭时先让 readiness 失败，再停止 HTTP 接收并等待在途请求。`rumqttd 0.20` 没有公开 graceful stop API，因此运行报告会把 Broker 线程标为 detached。Broker listener 的 TCP 探测只表示端口已监听，不能代替 `rumqttc` 客户端 ConnAck、订阅和设备授权。
+先通过受限环境变量 `IOTA_TIMESCALE_URL` 和 `IOTA_SITE_TOKEN` 提供站点连接串与 HTTP 令牌。运行 `cargo run --locked -q -p iota -- serve --config examples/site.toml` 后，进程负责连接站点 TimescaleDB、绑定 HTTP、按配置启动嵌入式 `rumqttd` 并暴露 `/healthz` 与 `/readyz`。关闭时先让 readiness 失败，再停止 HTTP 接收并等待在途请求。`rumqttd 0.20` 没有公开 graceful stop API，因此运行报告会把 Broker 线程标为 detached。Broker listener 的 TCP 探测只表示端口已监听，不能代替 `rumqttc` 客户端 ConnAck、订阅和设备授权。
 
 启用 `external_process_enabled` 后，站点运行时会通过 `iota-broker::MosquittoDeployer` 原子安装 ACL 与 Mosquitto 配置，执行 `mosquitto --test-config`，启动受控子进程并回读监听端口、PID 和配置 SHA-256 指纹。站点停止时向该子进程发送 TERM 并等待退出。配置检查、安装或启动失败会恢复部署前的 ACL 与配置文件。关闭该开关时只生成配置文件，由外部 supervisor 负责启动 Broker。
 

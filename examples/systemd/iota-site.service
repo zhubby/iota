@@ -7,7 +7,7 @@ Wants=network-online.target iota-linux-agent.service
 Type=exec
 User=iota
 Group=iota
-# Keep relative database paths in private persistent storage.
+# Use a private working directory for local state and audit archives.
 StateDirectory=iota
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/iota

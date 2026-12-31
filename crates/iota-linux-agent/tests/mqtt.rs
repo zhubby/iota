@@ -1,7 +1,11 @@
-//! Standalone disk Agent, loopback MQTT broker and the real SQLite site worker.
+//! Standalone disk Agent, loopback MQTT broker and the real TimescaleDB site worker.
 
 #![cfg(unix)]
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
+use common::TestDb;
 use std::{
     fs,
     net::{SocketAddr, TcpListener},
@@ -214,7 +218,10 @@ struct Site {
 
 impl Site {
     fn start(config: &SiteConfig) -> Self {
-        let service = shared_service(SiteService::open(&config.site.database_path, "lab").unwrap());
+        let service = shared_service(
+            SiteService::open_timescaledb(config.site.timescaledb_config().unwrap().url(), "lab")
+                .unwrap(),
+        );
         let site = SiteProcess::new(config.clone()).unwrap();
         let health = site.health();
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -245,6 +252,9 @@ impl Site {
 
 #[tokio::test]
 async fn offline_alerts_survive_agent_restart_and_drain_once_after_site_commit() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = directory();
     let root = dir.path();
     // Reserve a local address with no functioning broker. Sampling must
@@ -282,8 +292,7 @@ async fn offline_alerts_survive_agent_restart_and_drain_once_after_site_commit()
     .unwrap();
     let url = format!("mqtts://localhost:{}", listen.port());
     let address = free_address();
-    let database = root.join("site.sqlite");
-    let mut service = SiteService::open(&database, "lab").unwrap();
+    let mut service = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     // Recreate the crash window where the first row committed, but no receipt
     // reached the agent. On replay the site must acknowledge the duplicate.
     service
@@ -295,7 +304,7 @@ async fn offline_alerts_survive_agent_restart_and_drain_once_after_site_commit()
         .unwrap();
     drop(service);
     let mut config = SiteConfig::default();
-    config.site.database_path = database.clone();
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = address;
     config.mqtt.enabled = true;
     config.mqtt.broker_url = url.clone();
@@ -385,7 +394,7 @@ async fn offline_alerts_survive_agent_restart_and_drain_once_after_site_commit()
     })
     .await;
     site.stop().await;
-    let mut reopened = SiteService::open(database, "lab").unwrap();
+    let mut reopened = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     let alerts: Vec<_> = reopened
         .linux_agent_health()
         .unwrap()
@@ -409,6 +418,9 @@ async fn offline_alerts_survive_agent_restart_and_drain_once_after_site_commit()
 
 #[tokio::test]
 async fn live_configuration_read_sample_change_restart_rollback_and_metric_manifest() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     use iota_protocol::configuration::{ConfigAction, ConfigChange, Sampling};
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = || {
@@ -430,7 +442,7 @@ async fn live_configuration_read_sample_change_restart_rollback_and_metric_manif
     .unwrap();
     let url = format!("mqtt://{listen}");
     let mut config = SiteConfig::default();
-    config.site.database_path = root.join("settings.sqlite");
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = free_address();
     config.mqtt.enabled = true;
     config.mqtt.broker_url = url.clone();

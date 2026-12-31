@@ -1,8 +1,8 @@
 # IoTA 设备接入协议 v1
 
-**M1 设计草案。** 当前已实现 `iota-protocol` 的离线 JSON 解码、领域归一化、内存会话门控和命令生命周期边界。`iota-site` 提供纯领域事件投影和版本化恢复边界，`iota-storage` 已提供 SQLite 事件与发件箱适配器，`iota-site-service` 已组合本地站点服务和有界 transport-neutral 发件箱处理，`iota-scheduler` 已将已提交适配事件重放结果与命令事件、发件箱、流程游标和运行记录原子提交，`iota-device` 与 `iota-mqtt` 已提供统一设备接入和 MQTT Broker 边界，`iota-mqtt` 使用 `rumqttc`，`iota-broker` 使用 `rumqttd`。站点配置装配、客户端 TLS 校验、环境变量凭据轮换、TLS 材料轮换和缺失材料的 fail-closed 撤销路径，以及外部 ACL 文件生成的本地前置已经完成。外部 ACL-capable Broker 的本机进程部署回读和模拟设备 preflight 已完成。[Q8B 实板](q8b-resident.md)已验证实验室 MQTT 只读上报、主题 ACL、Broker 侧 CRL 生效和证书换代。生产部署、生产凭据撤销与实板控制仍待验收。示例数值只用于协议测试，不能直接作为硬件安全阈值。
+**M1 设计草案。** 当前已实现 `iota-protocol` 的离线 JSON 解码、领域归一化、内存会话门控和命令生命周期边界。`iota-site` 提供纯领域事件投影和版本化恢复边界，`iota-storage` 已提供 TimescaleDB 事件与发件箱适配器，`iota-site-service` 已组合本地站点服务和有界 transport-neutral 发件箱处理，`iota-scheduler` 已将已提交适配事件重放结果与命令事件、发件箱、流程游标和运行记录原子提交，`iota-device` 与 `iota-mqtt` 已提供统一设备接入和 MQTT Broker 边界，`iota-mqtt` 使用 `rumqttc`，`iota-broker` 使用 `rumqttd`。站点配置装配、客户端 TLS 校验、环境变量凭据轮换、TLS 材料轮换和缺失材料的 fail-closed 撤销路径，以及外部 ACL 文件生成的本地前置已经完成。外部 ACL-capable Broker 的本机进程部署回读和模拟设备 preflight 已完成。[Q8B 实板](q8b-resident.md)已验证实验室 MQTT 只读上报、主题 ACL、Broker 侧 CRL 生效和证书换代。生产部署、生产凭据撤销与实板控制仍待验收。示例数值只用于协议测试，不能直接作为硬件安全阈值。
 
-离线适配层拒绝未知字段、重复 JSON 键、未知主版本、非法标识、超出安全整数范围的计数器、错误类型或数值范围、只读点写入、旧清单版本、未登记设备、未上线报告、旧会话、重复或乱序报告。归一化时还要求报告或命令主题与清单主题拥有相同的站点和设备。拒绝路径不会推进内存中的会话游标。内存注册表会保留命令、回执和目标读回证据，并将状态区分为等待回执、拒绝、未知、等待读回、已确认和已过期。同一命令的相同重投与回执重投幂等，同一点位的未决写入互斥。达到截止时间后，未确认命令保持过期证据，迟到回执被拒绝，新的人工命令可以在新截止时间下重新提交。`iota-device` 已提供不依赖具体传输的帧解码、命令编码、来源身份和生命周期契约，串口/RS485 已提供固定网关/总线/从站地址映射与独立会话边界，Linux Agent 已提供预登记设备/点位只读清单和独立主机健康告警边界。`iota-site-service` 将验证后的设备帧接入同一 SQLite 事件流，并把 Linux 主机告警持久化为不可写设备的站内告警。`iota-mqtt` 固定 QoS 1 并拒绝跨站点、跨设备、错误 QoS、非法 retained 控制消息和入站 command。`rumqttc`/`rumqttd` 第三方封装已接入。串口/RS485 已有具体传输边界。`iota-device` 使用 `serialport 4.10.1` 提供同步 OS 端口包装，同时保留可注入的 `SerialIo` 以便离线回放。当前只验证帧处理和地址路由，未打开现场端口、未验证收发器方向控制，也未执行实板联调。独立 Linux Agent 支持通过 MQTT 或 Unix socket 把只读磁盘报告和主机告警送入站点。测试覆盖进程重启、采集失败、权限、告警和恢复。Q8B 已验证进程重启、整板正常重启和断网重连后的会话换代，整板断电恢复与生产凭据运维仍待验收。
+离线适配层拒绝未知字段、重复 JSON 键、未知主版本、非法标识、超出安全整数范围的计数器、错误类型或数值范围、只读点写入、旧清单版本、未登记设备、未上线报告、旧会话、重复或乱序报告。归一化时还要求报告或命令主题与清单主题拥有相同的站点和设备。拒绝路径不会推进内存中的会话游标。内存注册表会保留命令、回执和目标读回证据，并将状态区分为等待回执、拒绝、未知、等待读回、已确认和已过期。同一命令的相同重投与回执重投幂等，同一点位的未决写入互斥。达到截止时间后，未确认命令保持过期证据，迟到回执被拒绝，新的人工命令可以在新截止时间下重新提交。`iota-device` 已提供不依赖具体传输的帧解码、命令编码、来源身份和生命周期契约，串口/RS485 已提供固定网关/总线/从站地址映射与独立会话边界，Linux Agent 已提供预登记设备/点位只读清单和独立主机健康告警边界。`iota-site-service` 将验证后的设备帧接入同一 TimescaleDB 事件流，并把 Linux 主机告警持久化为不可写设备的站内告警。`iota-mqtt` 固定 QoS 1 并拒绝跨站点、跨设备、错误 QoS、非法 retained 控制消息和入站 command。`rumqttc`/`rumqttd` 第三方封装已接入。串口/RS485 已有具体传输边界。`iota-device` 使用 `serialport 4.10.1` 提供同步 OS 端口包装，同时保留可注入的 `SerialIo` 以便离线回放。当前只验证帧处理和地址路由，未打开现场端口、未验证收发器方向控制，也未执行实板联调。独立 Linux Agent 支持通过 MQTT 或 Unix socket 把只读磁盘报告和主机告警送入站点。测试覆盖进程重启、采集失败、权限、告警和恢复。Q8B 已验证进程重启、整板正常重启和断网重连后的会话换代，整板断电恢复与生产凭据运维仍待验收。
 
 ## 串口 / RS485 线缆帧
 
@@ -25,7 +25,7 @@
 | `manifest`、`availability`、`report` | Agent → 站点 | 沿用 v1 只读设备 JSON。每次正常采样重发完整快照。失败时报告离线，连接异常断开时由 Broker 发送离线遗嘱 |
 | `agent/q8b/queue` | Agent → 站点 | [七字段队列快照](#队列快照)，上线、入队和出队时发送，另有 5 秒心跳。独立使用递增的快照序号 |
 | `agent/q8b/alert` | Agent → 站点 | 当前队首的连接代次、原始告警时间和告警码。一次只等待一条回执 |
-| `agent/q8b/receipt` | 站点 → Agent | 成功提交 SQLite 或确认同一记录已存在后，原样回传告警载荷 |
+| `agent/q8b/receipt` | 站点 → Agent | 成功提交 TimescaleDB 事务或确认同一记录已存在后，原样回传告警载荷 |
 
 告警和回执使用相同的 JSON 对象，最多 256 字节。只接受以下三个字段。两个数值均为 1 至 `MAX_COUNTER` 的整数，告警码为 `disk_low`、`disk_recovered` 或 `degraded`。
 
@@ -100,7 +100,7 @@ Agent 独占私有状态目录（0700），用临时文件原子替换 `state.js
 
 1. Agent 在站点离线期间继续采样。每次产生告警时，把告警状态、发生时间和待发队列一起写入 `state.json`，持久化成功后才发送。队列只保存三种健康告警，历史磁盘读数不补发。
 2. 新告警使用当前毫秒时间和上一条告警时间加 1 的较大值。即使时钟回拨或同一毫秒发生多次变化，时间戳也严格递增。队列清空后仍保留上次时间，重试沿用原时间戳。
-3. 每次只发送队首一条。站点在同一 SQLite 事务内按 `(site_id, agent_id, code, occurred_at_ms)` 插入并核对记录，提交成功后释放站点锁，再发送回执。相同记录重投仍可得到确认。连接代次用于校验队列帧和回执，不参与去重。
+3. 每次只发送队首一条。站点在同一 PostgreSQL 事务内按 `(site_id, agent_id, code, occurred_at_ms)` 插入并核对记录，提交成功后释放站点锁，再发送回执。相同记录重投仍可得到确认。连接代次用于校验队列帧和回执，不参与去重。
 4. Agent 只有在截止前收到完全匹配的回执才移除队首，保存成功后继续发送下一条。未确认时仍可采样和排队。重连或重启后使用新的 `boot_id` 从队首重试。IPC 模式遇到断线、错误或过期回执、意外下行数据、写入等待超过 2 秒时，关闭该连接并保留未确认队列。SIGINT 或 SIGTERM 时，已上线的 IPC Agent 尝试发送离线状态并清理自己的 socket。
 
 `--ack-timeout-ms` 默认 5000，范围 1 至 86400000 毫秒。IPC 从告警帧写完后起算，分片到达不会延期。[MQTT 模式](#linux-agent-mqtt)从告警交给客户端后起算。提交失败时站点不回执，停止该接收线程并降低就绪状态，修复数据库后需重启站点。回执写入失败只触发重连。连接就绪时仍可能有积压，可通过[队列状态接口](#告警查询与队列状态)核对。
@@ -115,7 +115,7 @@ Agent 独占私有状态目录（0700），用临时文件原子替换 `state.js
 
 | 路径 | 数据来源 | 适用问题 |
 |---|---|---|
-| `GET /api/v1/sites/lab/linux-agent/alerts` | 本站 SQLite 已提交的健康告警和连接生命周期记录 | 哪些告警已入库，何时发生过断线 |
+| `GET /api/v1/sites/lab/linux-agent/alerts` | 本站 TimescaleDB 已提交的健康告警和连接生命周期记录 | 哪些告警已入库，何时发生过断线 |
 | `GET /api/v1/sites/lab/linux-agent/queue` | 当前配置的 Agent 通过 MQTT 或 IPC 上报的最近快照 | 还有多少条未确认，是否已暂停采样 |
 
 #### 工作台只读监测
@@ -266,11 +266,11 @@ Agent 在连接后、告警持久化入队和确认出队后发送 MQTT 队列�
 
 ### systemd 生命周期与 socket 权限
 
-[Agent unit](../examples/systemd/iota-linux-agent.service) 和[站点 unit](../examples/systemd/iota-site.service) 是配套的部署示例。用 `cargo build --locked --release -p iota-linux-agent` 构建。部署示例约定二进制位于 `/usr/libexec/iota-linux-agent`，并预先配置两个服务账号和专用组。站点使用 `/etc/iota/site.toml` 和受限的 `/etc/iota/site.env` 提供的令牌。[示例配置](../examples/site.toml) 已提供磁盘绑定，默认关闭 Agent。
+[Agent unit](../examples/systemd/iota-linux-agent.service) 和[站点 unit](../examples/systemd/iota-site.service) 是配套的部署示例。用 `cargo build --locked --release -p iota -p iota-linux-agent` 构建。部署示例约定站点程序位于 `/usr/bin/iota`，Agent 位于 `/usr/libexec/iota-linux-agent`，并预先配置两个服务账号和专用组。站点读取 `/etc/iota/site.toml`。[示例配置](../examples/site.toml)通过受限的 `/etc/iota/site.env` 读取 `IOTA_SITE_TOKEN` 和 `IOTA_TIMESCALE_URL`，已提供磁盘绑定，默认关闭 Agent。启动前核对站点账号能连接目标 TimescaleDB，并能在所选 schema 初始化站点表和 hypertable。
 
 - 站点通过 `Wants` 和 `After` 请求先启动 Agent。`Type=exec` 只确认进程已执行，socket 可能尚未出现。Agent 启动失败时站点仍能提供 HTTP 探针并记录连接故障。
 - Agent 的 `PartOf=iota-site.service` 使站点停止或重启时同步处理 Agent。两者均使用 SIGTERM 停止，异常退出后按 `Restart=on-failure` 和 `RestartSec=2s` 重启。单独重启 Agent 时，站点保持运行并重连。
-- Agent 使用 `iota-agent:iota`，独占 `/run/iota`（0750）。systemd 另为 Agent 管理 `/var/lib/iota-linux-agent`（0700）。Agent 拒绝组或其他用户可写的 socket 直属目录，不覆盖已有路径。创建 `linux-agent.sock` 后显式设为 0660 才监听。同账号部署也可使用 0600。退出时只删除设备号和 inode 均匹配的 socket。仅靠 `UMask=0007` 无法保证精确模式。站点使用 `iota:iota`，通过组权限连接，不创建、删除或修复 socket。站点数据库和生成的配置使用私有目录 `/var/lib/iota`（0700）。禁止把凭据放入 Agent 的运行目录或向共享组开放私钥。
+- Agent 使用 `iota-agent:iota`，独占 `/run/iota`（0750）。systemd 另为 Agent 管理 `/var/lib/iota-linux-agent`（0700）。Agent 拒绝组或其他用户可写的 socket 直属目录，不覆盖已有路径。创建 `linux-agent.sock` 后显式设为 0660 才监听。同账号部署也可使用 0600。退出时只删除设备号和 inode 均匹配的 socket。仅靠 `UMask=0007` 无法保证精确模式。站点使用 `iota:iota`，通过组权限连接，不创建、删除或修复 socket。站点工作目录为 `/var/lib/iota`（0700），数据库文件由 TimescaleDB 服务管理。禁止把凭据放入 Agent 的运行目录或向共享组开放私钥。
 - TOML 写作 `socket_mode = 0o660`，等价十进制值为 `432`。省略或设为 `0` 只取消精确匹配。配置值不得超出 `0o777` 或允许其他用户写入。非法配置在进程装配前拒绝。
 - 每次连接前后都检查路径末项，拒绝符号链接、非 socket、特殊权限位和其他用户可写的 socket。检查失败或设备号、inode 变化时丢弃连接，不摄取数据。父目录必须可信，路径检查不能认证对端进程身份。已建立连接的权限变化在下次连接时检查。
 
@@ -290,9 +290,9 @@ Agent 在连接后、告警持久化入队和确认出队后发送 MQTT 队列�
 
 已连接过的 Agent 在重试时缺席不会再触发启动失败告警。受控停止不会新增断连告警。启用后，未连接时 `/healthz` 仍返回 200，`/readyz` 返回 503。连接事件成功持久化且其他依赖就绪后，`/readyz` 恢复 200。告警写入失败会将数据库和 Agent 标记为未就绪并停止该 worker。
 
-[进程集成测试](../crates/iota-linux-agent/tests/site.rs)在 Unix 上启动独立 Agent，使用临时目录、站点运行时和 SQLite 回读。[站点确认测试](../crates/iota-site-runtime/tests/linux_agent_queue.rs)覆盖重复投递、回执丢失和提交失败。在 Linux 容器中用 8 MiB 的临时内存文件系统验证低空间、恢复、离线积压与断线补发。上述同机 unit 仅做静态检查。[Q8B 常驻部署](q8b-resident.md)另用两套板端 unit，已在目标机验收 systemd、服务账号、socket 权限、断线重连和跨进程重启恢复。
+[进程集成测试](../crates/iota-linux-agent/tests/site.rs)在 Unix 上启动独立 Agent，使用临时目录和站点运行时，从隔离的 TimescaleDB schema 回读。运行前按[开发验证](../README.md#开发验证)设置 `IOTA_TIMESCALE_TEST_URL`。[站点确认测试](../crates/iota-site-runtime/tests/linux_agent_queue.rs)覆盖重复投递、回执丢失和提交失败。在 Linux 容器中用 8 MiB 的临时内存文件系统验证低空间、恢复、离线积压与断线补发。上述同机 unit 仅做静态检查。[Q8B 常驻部署](q8b-resident.md)另用两套板端 unit，已在目标机验收 systemd、服务账号、socket 权限、断线重连和跨进程重启恢复。
 
-[Radxa Dragon Q8B 只读实测](docker-q8b.md)通过 Tailscale 上的 SSH 隧道将板端 Unix socket 接入本机 Docker。根文件系统报告与板端可用块数一致。临时调整阈值模拟低空间和恢复，验证离线两条告警在重连后各入库一次，换代和站点重启后无重复。未执行设备控制。
+[Radxa Dragon Q8B 只读实测](docker-q8b.md)记录了存储切换前的现场结果。当时通过 Tailscale 上的 SSH 隧道将板端 Unix socket 接入本机 Docker。根文件系统报告与板端可用块数一致。临时调整阈值模拟低空间和恢复，验证离线两条告警在重连后各入库一次，换代和站点重启后无重复。未执行设备控制。
 
 [Q8B 整板重启和断网实测](q8b-recovery.md)分别核对 Linux 内核启动标识与两路设备的协议 `boot_id`。正常重启后，内核启动标识变化。单独阻断业务流量 55 秒时，站点先观察到 Agent 队列快照过期，随后确认 IPC 断开，`/readyz` 返回 503。流量恢复后，磁盘和温度各以新代次上报，队列快照恢复有效且待回执数为零。协议代次可因连接重试跳号，不能据此推算整板重启次数。
 

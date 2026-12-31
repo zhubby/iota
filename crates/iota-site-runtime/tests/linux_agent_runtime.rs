@@ -6,6 +6,10 @@
 
 #![cfg(unix)]
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
+use common::TestDb;
 use std::{
     collections::BTreeSet,
     fs,
@@ -149,7 +153,9 @@ async fn get_json(
 
 #[tokio::test]
 async fn site_process_ingests_linux_agent_frames_and_persists_health_alerts() {
-    let database_path = temporary_path("linux-agent-runtime", "sqlite");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let socket_path = PathBuf::from(format!("/tmp/iota-linux-agent-{}.sock", std::process::id()));
     let _ = fs::remove_file(&socket_path);
     let agent_socket_path = socket_path.clone();
@@ -175,7 +181,7 @@ async fn site_process_ingests_linux_agent_frames_and_persists_health_alerts() {
     });
 
     let mut config = SiteConfig::default();
-    config.site.database_path = database_path.clone();
+    config.site.database_url = Some(db.url.clone());
     let http_address = free_http_address();
     config.http.bind = http_address;
     config.linux_agent.enabled = true;
@@ -190,7 +196,7 @@ async fn site_process_ingests_linux_agent_frames_and_persists_health_alerts() {
     }];
     let process = iota_site_runtime::SiteProcess::new(config).expect("site process");
     let health = process.health();
-    let shared = shared_service(SiteService::open(&database_path, "lab").expect("site store"));
+    let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("site store"));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(process.run_until_with_shared_service(
         Arc::clone(&shared),
@@ -257,7 +263,7 @@ async fn site_process_ingests_linux_agent_frames_and_persists_health_alerts() {
     agent_thread.join().expect("join test Agent");
 
     drop(shared);
-    let reopened = SiteService::open(&database_path, "lab").expect("reopen site store");
+    let reopened = SiteService::open_timescaledb(&db.url, "lab").expect("reopen site store");
     let alerts = reopened.linux_agent_health().expect("reopen health alerts");
     let disk_alerts: Vec<_> = alerts
         .iter()
@@ -266,13 +272,14 @@ async fn site_process_ingests_linux_agent_frames_and_persists_health_alerts() {
     assert_eq!(disk_alerts.len(), 1);
     assert_eq!(disk_alerts[0].agent_id, "host-01");
 
-    let _ = fs::remove_file(database_path);
     let _ = fs::remove_file(socket_path);
 }
 
 #[tokio::test]
 async fn linux_agent_disconnect_marks_readyz_unready_and_reconnects_once() {
-    let database_path = temporary_path("linux-agent-reconnect", "sqlite");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let socket_path = PathBuf::from(format!(
         "/tmp/iota-linux-agent-reconnect-{}.sock",
         std::process::id()
@@ -319,7 +326,7 @@ async fn linux_agent_disconnect_marks_readyz_unready_and_reconnects_once() {
     });
 
     let mut config = SiteConfig::default();
-    config.site.database_path = database_path.clone();
+    config.site.database_url = Some(db.url.clone());
     let http_address = free_http_address();
     config.http.bind = http_address;
     config.linux_agent.enabled = true;
@@ -334,7 +341,7 @@ async fn linux_agent_disconnect_marks_readyz_unready_and_reconnects_once() {
     }];
     let process = iota_site_runtime::SiteProcess::new(config).expect("site process");
     let health = process.health();
-    let shared = shared_service(SiteService::open(&database_path, "lab").expect("site store"));
+    let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("site store"));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(process.run_until_with_shared_service(
         Arc::clone(&shared),
@@ -437,7 +444,7 @@ async fn linux_agent_disconnect_marks_readyz_unready_and_reconnects_once() {
     release_tx.send(()).expect("release Agent");
     agent_thread.join().expect("join Agent");
     drop(shared);
-    let reopened = SiteService::open(&database_path, "lab").expect("reopen site store");
+    let reopened = SiteService::open_timescaledb(&db.url, "lab").expect("reopen site store");
     let alerts = reopened
         .linux_agent_health()
         .expect("reopen lifecycle alerts");
@@ -455,13 +462,14 @@ async fn linux_agent_disconnect_marks_readyz_unready_and_reconnects_once() {
             .count(),
         1
     );
-    let _ = fs::remove_file(database_path);
     let _ = fs::remove_file(socket_path);
 }
 
 #[tokio::test]
 async fn linux_agent_reconnect_rejects_old_session_reports_and_recovers() {
-    let database_path = temporary_path("linux-agent-old-session", "sqlite");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let socket_path = PathBuf::from(format!(
         "/tmp/iota-linux-agent-old-session-{}.sock",
         std::process::id()
@@ -556,7 +564,7 @@ async fn linux_agent_reconnect_rejects_old_session_reports_and_recovers() {
     });
 
     let mut config = SiteConfig::default();
-    config.site.database_path = database_path.clone();
+    config.site.database_url = Some(db.url.clone());
     let http_address = free_http_address();
     config.http.bind = http_address;
     config.linux_agent.enabled = true;
@@ -571,7 +579,7 @@ async fn linux_agent_reconnect_rejects_old_session_reports_and_recovers() {
     }];
     let process = iota_site_runtime::SiteProcess::new(config).expect("site process");
     let health = process.health();
-    let shared = shared_service(SiteService::open(&database_path, "lab").expect("site store"));
+    let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("site store"));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(process.run_until_with_shared_service(
         Arc::clone(&shared),
@@ -688,13 +696,14 @@ async fn linux_agent_reconnect_rejects_old_session_reports_and_recovers() {
         .send(())
         .expect("release recovered Agent connection");
     agent_thread.join().expect("join Agent");
-    let _ = fs::remove_file(database_path);
     let _ = fs::remove_file(socket_path);
 }
 
 #[tokio::test]
 async fn linux_agent_bad_crc_marks_unready_and_reconnects() {
-    let database_path = temporary_path("linux-agent-bad-crc", "sqlite");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let socket_path = PathBuf::from(format!(
         "/tmp/iota-linux-agent-bad-crc-{}.sock",
         std::process::id()
@@ -752,7 +761,7 @@ async fn linux_agent_bad_crc_marks_unready_and_reconnects() {
     });
 
     let mut config = SiteConfig::default();
-    config.site.database_path = database_path.clone();
+    config.site.database_url = Some(db.url.clone());
     let http_address = free_http_address();
     config.http.bind = http_address;
     config.linux_agent.enabled = true;
@@ -767,7 +776,7 @@ async fn linux_agent_bad_crc_marks_unready_and_reconnects() {
     }];
     let process = iota_site_runtime::SiteProcess::new(config).expect("site process");
     let health = process.health();
-    let shared = shared_service(SiteService::open(&database_path, "lab").expect("site store"));
+    let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("site store"));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(process.run_until_with_shared_service(
         Arc::clone(&shared),
@@ -825,7 +834,6 @@ async fn linux_agent_bad_crc_marks_unready_and_reconnects() {
         .send(())
         .expect("release recovered Agent connection");
     agent_thread.join().expect("join Agent");
-    let _ = fs::remove_file(database_path);
     let _ = fs::remove_file(socket_path);
 }
 
@@ -870,9 +878,9 @@ impl Drop for SocketDir {
     }
 }
 
-fn socket_config(dir: &SocketDir) -> SiteConfig {
+fn socket_config(dir: &SocketDir, db: &TestDb) -> SiteConfig {
     let mut config = SiteConfig::default();
-    config.site.database_path = dir.0.join("site.sqlite");
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = free_http_address();
     config.linux_agent.enabled = true;
     config.linux_agent.socket_path = dir.0.join("agent.sock");
@@ -889,12 +897,14 @@ fn socket_config(dir: &SocketDir) -> SiteConfig {
 
 #[tokio::test]
 async fn restart_closes_only_online_agent_generations_before_serving_devices() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     const MANIFEST: &[u8] =
         br#"{"revision":1,"points":{"temperature":{"type":"number","unit":"C","access":"r"}}}"#;
     let dir = SocketDir::new();
-    let config = socket_config(&dir);
-    let database = &config.site.database_path;
-    let mut service = SiteService::open(database, "lab").unwrap();
+    let config = socket_config(&dir, &db);
+    let mut service = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     for device in ["host-temp", "mqtt-temp"] {
         let base = format!("iota/v1/lab/{device}");
         service
@@ -922,7 +932,7 @@ async fn restart_closes_only_online_agent_generations_before_serving_devices() {
         let address = run_config.http.bind;
         let process = iota_site_runtime::SiteProcess::new(run_config).unwrap();
         let health = process.health();
-        let shared = shared_service(SiteService::open(database, "lab").unwrap());
+        let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(process.run_until_with_shared_service(
             Arc::clone(&shared),
@@ -946,7 +956,7 @@ async fn restart_closes_only_online_agent_generations_before_serving_devices() {
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
     }
-    let reopened = SiteService::open(database, "lab").unwrap();
+    let reopened = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     let events = reopened.persisted().unwrap().events;
     assert_eq!(events.len(), 7);
     assert_eq!(events[6].topic, "iota/v1/lab/host-temp/availability");
@@ -958,15 +968,17 @@ async fn restart_closes_only_online_agent_generations_before_serving_devices() {
 
 #[tokio::test]
 async fn a_restarted_site_rejects_the_closed_boot_and_accepts_a_new_generation() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     const MANIFEST: &[u8] =
         br#"{"revision":1,"points":{"temperature":{"type":"number","unit":"C","access":"r"}}}"#;
     const ONLINE: &[u8] = br#"{"boot_id":7,"online":true}"#;
     const MANIFEST_TOPIC: &str = "iota/v1/lab/host-temp/manifest";
     const AVAILABILITY: &str = "iota/v1/lab/host-temp/availability";
     let dir = SocketDir::new();
-    let config = socket_config(&dir);
-    let database = config.site.database_path.clone();
-    let mut service = SiteService::open(&database, "lab").unwrap();
+    let config = socket_config(&dir, &db);
+    let mut service = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     service.ingest(10, MANIFEST_TOPIC, MANIFEST).unwrap();
     service.ingest(11, AVAILABILITY, ONLINE).unwrap();
     drop(service);
@@ -974,7 +986,7 @@ async fn a_restarted_site_rejects_the_closed_boot_and_accepts_a_new_generation()
     let socket = &config.linux_agent.socket_path;
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     fs::set_permissions(socket, fs::Permissions::from_mode(0o660)).unwrap();
-    let shared = shared_service(SiteService::open(&database, "lab").unwrap());
+    let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
     let process = iota_site_runtime::SiteProcess::new(config).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(process.run_until_with_shared_service(
@@ -1015,14 +1027,16 @@ async fn a_restarted_site_rejects_the_closed_boot_and_accepts_a_new_generation()
 
 #[tokio::test]
 async fn linux_agent_startup_failure_tracks_each_cause_once_and_recovers() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = SocketDir::new();
-    let config = socket_config(&dir);
+    let config = socket_config(&dir, &db);
     let socket_path = config.linux_agent.socket_path.clone();
-    let database = config.site.database_path.clone();
     let address = config.http.bind;
     let process = iota_site_runtime::SiteProcess::new(config).unwrap();
     let health = process.health();
-    let shared = shared_service(SiteService::open(&database, "lab").unwrap());
+    let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(process.run_until_with_shared_service(
         Arc::clone(&shared),
@@ -1078,7 +1092,7 @@ async fn linux_agent_startup_failure_tracks_each_cause_once_and_recovers() {
     drop(shared);
     drop(replacement);
 
-    let reopened = shared_service(SiteService::open(&database, "lab").unwrap());
+    let reopened = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
     assert_eq!(
         alert_codes(&reopened),
         [
@@ -1104,8 +1118,11 @@ async fn linux_agent_startup_failure_tracks_each_cause_once_and_recovers() {
 
 #[tokio::test]
 async fn linux_agent_permission_denied_is_distinct_and_recovers() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = SocketDir::new();
-    let mut config = socket_config(&dir);
+    let mut config = socket_config(&dir, &db);
     let address = config.http.bind;
     let restricted = dir.0.join("restricted");
     fs::create_dir(&restricted).unwrap();
@@ -1122,7 +1139,7 @@ async fn linux_agent_permission_denied_is_distinct_and_recovers() {
     }
     let process = iota_site_runtime::SiteProcess::new(config).unwrap();
     let health = process.health();
-    let shared = shared_service(SiteService::open_in_memory("lab").unwrap());
+    let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(process.run_until_with_shared_service(
         Arc::clone(&shared),
@@ -1175,15 +1192,18 @@ fn linux_agent_rejects_symlink_and_world_write_even_without_exact_mode() {
 
 #[tokio::test]
 async fn queue_http_tracks_reported_depth_across_receipts_disconnect_and_reconnect() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     use iota_device::{LinuxAgentIpcFrame as Frame, LinuxAgentQueueStatus};
     use serde_json::json;
     const QUEUE: &str = "/api/v1/sites/lab/linux-agent/queue";
     const ALERTS: &str = "/api/v1/sites/lab/linux-agent/alerts?code=disk_low";
     let dir = SocketDir::new();
-    let config = socket_config(&dir);
+    let config = socket_config(&dir, &db);
     let socket = config.linux_agent.socket_path.clone();
     let address = config.http.bind;
-    let shared = shared_service(SiteService::open(&config.site.database_path, "lab").unwrap());
+    let shared = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
     let process = iota_site_runtime::SiteProcess::new(config).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(process.run_until_with_shared_service(

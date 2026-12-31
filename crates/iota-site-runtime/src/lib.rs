@@ -1,7 +1,7 @@
 //! Site-level process assembly for IoTA.
 //!
 //! This crate owns deployment concerns such as layered configuration, opening
-//! the site's SQLite store, starting the optional embedded broker, binding HTTP,
+//! the site's TimescaleDB store, starting the optional embedded broker, binding HTTP,
 //! and coordinating process shutdown. Domain crates remain transport and I/O
 //! free.
 
@@ -46,7 +46,7 @@ use iota_scheduler::{OnlineScheduler, RuntimeEventBridge, ScheduledEvent};
 use iota_site_service::{ServiceError, SiteService};
 use iota_storage::{
     FlowCursor, FlowRunPathEntry, FlowRunRecord, FlowRunState, OutboxItem, OutboxState,
-    TimescaleDbConfig, TimescaleDbStore,
+    TimescaleDbConfig,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -235,28 +235,12 @@ impl Default for MqttSection {
     }
 }
 
-/// Durable storage backend selected by the site process.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum DatabaseBackend {
-    /// SQLite remains available to deterministic tests and local recovery tools.
-    #[default]
-    Sqlite,
-    /// PostgreSQL with the TimescaleDB extension.
-    Timescaledb,
-}
-
 /// Site identity and durable storage settings.
-#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SiteSection {
     /// Stable site namespace used by protocol topics and storage.
     pub id: String,
-    /// SQLite database path.
-    pub database_path: PathBuf,
-    /// Selected durable storage backend.
-    #[serde(default)]
-    pub database_backend: DatabaseBackend,
     /// PostgreSQL/TimescaleDB URL. Prefer supplying this through an environment override.
     #[serde(default)]
     pub database_url: Option<String>,
@@ -266,6 +250,41 @@ pub struct SiteSection {
     /// Private file containing the PostgreSQL/TimescaleDB URL.
     #[serde(default)]
     pub database_url_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for SiteSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SiteSection")
+            .field("id", &self.id)
+            .field(
+                "database_url",
+                &self.database_url.as_ref().map(|_| "[redacted]"),
+            )
+            .field("database_url_env", &self.database_url_env)
+            .field("database_url_file", &self.database_url_file)
+            .finish()
+    }
+}
+
+impl SiteSection {
+    /// Resolve the single explicitly configured URL source without exposing its contents.
+    pub fn timescaledb_config(&self) -> Result<TimescaleDbConfig, ConfigError> {
+        let url = match (
+            &self.database_url,
+            &self.database_url_env,
+            &self.database_url_file,
+        ) {
+            (Some(url), None, None) => Some(url.clone()),
+            (None, Some(name), None) => env::var(name).ok(),
+            (None, None, Some(path)) => fs::read_to_string(path).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            ConfigError::Invalid("expected one readable TimescaleDB URL source".into())
+        })?;
+        TimescaleDbConfig::new(url.trim())
+            .map_err(|_| ConfigError::Invalid("invalid TimescaleDB URL".into()))
+    }
 }
 
 /// HTTP deployment settings.
@@ -281,7 +300,7 @@ pub struct HttpSection {
         skip_serializing_if = "Option::is_none"
     )]
     pub users: Option<Vec<HttpUser>>,
-    /// Manage users in SQLite after the first import of http.users.
+    /// Manage users in the configured durable store after the first import of http.users.
     #[serde(default, deserialize_with = "http_users::deserialize_manage_accounts")]
     pub manage_accounts: bool,
     /// Optional authentication policy for the managed site. Omitted uses the defaults.
@@ -512,8 +531,8 @@ impl Default for SiteConfig {
         Self {
             site: SiteSection {
                 id: "lab".to_owned(),
-                database_path: PathBuf::from("site.sqlite"),
-                database_backend: DatabaseBackend::Sqlite,
+                // No local database is selected by default. Production startup
+                // requires an explicit TimescaleDB URL source.
                 database_url: None,
                 database_url_env: None,
                 database_url_file: None,
@@ -573,64 +592,50 @@ impl SiteConfig {
         if self.site.id.trim().is_empty() {
             return Err(ConfigError::Invalid("site.id must not be empty".into()));
         }
-        match self.site.database_backend {
-            DatabaseBackend::Sqlite => {
-                if self.site.database_url.is_some()
-                    || self.site.database_url_env.is_some()
-                    || self.site.database_url_file.is_some()
-                {
-                    return Err(ConfigError::Invalid(
-                        "site.database_url and site.database_url_env require database_backend=timescaledb".into(),
-                    ));
-                }
-            }
-            DatabaseBackend::Timescaledb => {
-                let sources = [
-                    self.site.database_url.is_some(),
-                    self.site.database_url_env.is_some(),
-                    self.site.database_url_file.is_some(),
-                ];
-                if sources.iter().filter(|set| **set).count() != 1 {
-                    return Err(ConfigError::Invalid(
-                        "timescaledb requires exactly one of site.database_url or site.database_url_env".into(),
-                    ));
-                }
-                if self
-                    .site
-                    .database_url_env
-                    .as_deref()
-                    .is_some_and(|name| name.trim().is_empty())
-                {
-                    return Err(ConfigError::Invalid(
-                        "site.database_url_env must not be empty".into(),
-                    ));
-                }
-                if self
-                    .site
-                    .database_url
-                    .as_deref()
-                    .is_some_and(|url| url.trim().is_empty())
-                {
-                    return Err(ConfigError::Invalid(
-                        "site.database_url must not be empty".into(),
-                    ));
-                }
-                if self
-                    .site
-                    .database_url_file
-                    .as_ref()
-                    .is_some_and(|path| path.as_os_str().is_empty())
-                {
-                    return Err(ConfigError::Invalid(
-                        "site.database_url_file must not be empty".into(),
-                    ));
-                }
-                if let Some(url) = self.site.database_url.as_deref() {
-                    TimescaleDbConfig::new(url).map_err(|error| {
-                        ConfigError::Invalid(format!("site.database_url is invalid: {error}"))
-                    })?;
-                }
-            }
+        let sources = [
+            self.site.database_url.is_some(),
+            self.site.database_url_env.is_some(),
+            self.site.database_url_file.is_some(),
+        ];
+        if sources.iter().filter(|set| **set).count() != 1 {
+            return Err(ConfigError::Invalid(
+                "TimescaleDB requires exactly one of site.database_url, site.database_url_env or site.database_url_file".into(),
+            ));
+        }
+        if self
+            .site
+            .database_url_env
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "site.database_url_env must not be empty".into(),
+            ));
+        }
+        if self
+            .site
+            .database_url
+            .as_deref()
+            .is_some_and(|url| url.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "site.database_url must not be empty".into(),
+            ));
+        }
+        if self
+            .site
+            .database_url_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "site.database_url_file must not be empty".into(),
+            ));
+        }
+        if let Some(url) = self.site.database_url.as_deref() {
+            TimescaleDbConfig::new(url).map_err(|error| {
+                ConfigError::Invalid(format!("site.database_url is invalid: {error}"))
+            })?;
         }
         self.http.validate_users()?;
         if let Some(key) = self
@@ -962,9 +967,22 @@ impl SiteConfig {
             rendered,
         )
         .map_err(RuntimeError::ExternalBrokerDeployment)?;
-        // A disabled account or a replaced shared token may still be present
-        // in the supervisor's environment. Never pass either to Mosquitto.
-        deployer.exclude_environment([self.http.token_env.clone(), "IOTA_SITE_TOKEN".to_owned()]);
+        // Mask database URLs and HTTP credentials, including inactive defaults
+        // and disabled users, for every Mosquitto subprocess.
+        deployer.exclude_environment([
+            self.http.token_env.clone(),
+            "IOTA_SITE_TOKEN".to_owned(),
+            "IOTA_TIMESCALE_URL".to_owned(),
+        ]);
+        // config::Environment folds case and maps the nested separator to a dot,
+        // while the process environment on Unix is case-sensitive.
+        deployer.exclude_environment(env::vars_os().filter_map(|(name, _)| {
+            let name = name.into_string().ok()?;
+            (name.eq_ignore_ascii_case("IOTA_CONFIG_SITE__DATABASE_URL")
+                || name.eq_ignore_ascii_case("IOTA_CONFIG_SITE.DATABASE_URL"))
+            .then_some(name)
+        }));
+        deployer.exclude_environment(self.site.database_url_env.iter().cloned());
         deployer.exclude_environment(
             self.http
                 .users
@@ -1055,8 +1073,11 @@ pub fn load_config_with_environment(
     load_site_config(path.as_ref(), environment, false)
 }
 
+pub use load_config as load_timescaledb_config;
+pub use load_config_with_environment as load_timescaledb_config_with_environment;
+
 /// Local recovery requires a file that names the target site and database
-/// explicitly. Neither process overrides nor default site paths are safe here.
+/// explicitly. Recovery ignores environment overrides and the default site ID.
 pub fn load_recovery_config(path: impl AsRef<Path>) -> Result<SiteConfig, ConfigError> {
     load_site_config(path.as_ref(), Some(config::Map::new()), true)
 }
@@ -1069,13 +1090,7 @@ fn load_site_config(
     let defaults = SiteConfig::default();
     let mut builder = Config::builder();
     if !recovery {
-        builder = builder
-            .set_default("site.id", defaults.site.id)?
-            .set_default(
-                "site.database_path",
-                defaults.site.database_path.to_string_lossy().into_owned(),
-            )?
-            .set_default("site.database_backend", "sqlite")?;
+        builder = builder.set_default("site.id", defaults.site.id)?;
     }
     let settings = builder
         .set_default("http.bind", defaults.http.bind.to_string())?
@@ -1165,6 +1180,11 @@ fn load_site_config(
                 .source(environment),
         )
         .build()?;
+    if settings.get_table("site")?.contains_key("database_path") {
+        return Err(ConfigError::Invalid(
+            "site.database_path is no longer accepted, use site.database_url or a restricted URL source".into(),
+        ));
+    }
     let http = settings.get_table("http")?;
     let config: SiteConfig = settings.try_deserialize()?;
     if !config.http.manage_accounts
@@ -1193,9 +1213,6 @@ pub enum RuntimeError {
     /// TimescaleDB could not be opened or passed its schema health check.
     #[error("TimescaleDB startup failed: {0}")]
     TimescaleDb(#[from] iota_storage::TimescaleDbError),
-    /// The TimescaleDB foundation is ready, but the full site storage adapter is still being ported.
-    #[error("TimescaleDB is configured, but the full site storage adapter is not yet available")]
-    TimescaleDbAdapterPending,
     /// HTTP router construction failed.
     #[error(transparent)]
     Http(#[from] HttpConfigError),
@@ -1901,7 +1918,7 @@ fn run_mqtt_worker(
                         // The adapter has already accepted the frame in its
                         // in-memory contract. Continuing after a durable
                         // write failure would make duplicate and session
-                        // decisions diverge from SQLite. Stop the worker and
+                        // decisions diverge from the event log. Stop the worker and
                         // let readiness expose the failure until recovery.
                         health.set_database_ready(false);
                         health.set_mqtt_ready(false);
@@ -2560,7 +2577,7 @@ impl SiteProcess {
     /// validated security-only updates from this exact configuration path.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let mut process = Self::new(load_config(path)?)?;
+        let mut process = Self::new(load_timescaledb_config(path)?)?;
         process.config_path = Some(path.to_owned());
         Ok(process)
     }
@@ -2597,62 +2614,17 @@ impl SiteProcess {
         } else {
             Some(self.config.http.directory(&self.config.site.id, None)?)
         };
-        let service = match self.config.site.database_backend {
-            DatabaseBackend::Sqlite => {
-                SiteService::open(&self.config.site.database_path, &self.config.site.id)?
-            }
-            DatabaseBackend::Timescaledb => {
-                let url = self
-                    .config
-                    .site
-                    .database_url
-                    .clone()
-                    .or_else(|| {
-                        self.config
-                            .site
-                            .database_url_env
-                            .as_deref()
-                            .and_then(|name| env::var(name).ok())
-                    })
-                    .or_else(|| {
-                        self.config
-                            .site
-                            .database_url_file
-                            .as_ref()
-                            .and_then(|path| fs::read_to_string(path).ok())
-                    })
-                    .ok_or_else(|| {
-                        RuntimeError::Config(ConfigError::Invalid(
-                            "TimescaleDB URL environment variable is missing".into(),
-                        ))
-                    })?;
-                tokio::task::spawn_blocking(
-                    move || -> Result<(), iota_storage::TimescaleDbError> {
-                        let url = url.trim().to_owned();
-                        let config = TimescaleDbConfig::new(url)?;
-                        let mut store = TimescaleDbStore::connect(&config)?;
-                        let health = store.health()?;
-                        if !health.hypertables_ready {
-                            return Err(iota_storage::TimescaleDbError::InvalidSchema(
-                                "TimescaleDB hypertables are incomplete".into(),
-                            ));
-                        }
-                        Ok(())
-                    },
-                )
-                .await
-                .map_err(|error| RuntimeError::TimescaleDbStartup(error.to_string()))??;
-                return Err(RuntimeError::TimescaleDbAdapterPending);
-            }
-        };
+        let database = self.config.site.timescaledb_config()?;
+        let service = SiteService::open_timescaledb(database.url(), &self.config.site.id)?;
         let shared_service = iota_http::shared_service(service);
-        self.run_with_users(shared_service, users, shutdown).await
+        self.run_with_users(shared_service, users, Some(database), shutdown)
+            .await
     }
 
     /// Runs the process against a caller-owned site service handle.
     ///
     /// HTTP, MQTT and a scheduler can use this entry point to share one
-    /// in-memory projection and SQLite connection. This prevents a second
+    /// in-memory projection and database connection. This prevents a second
     /// writer from assigning event IDs from a stale projection.
     /// The supplied token is ignored when per-person users are configured.
     pub async fn run_until_with_shared_service<F>(
@@ -2673,13 +2645,15 @@ impl SiteProcess {
                     .directory(&self.config.site.id, Some(token.into()))?,
             )
         };
-        self.run_with_users(shared_service, users, shutdown).await
+        self.run_with_users(shared_service, users, None, shutdown)
+            .await
     }
 
     async fn run_with_users<F>(
         self,
         shared_service: SharedSiteService,
         users: Option<UserDirectory>,
+        database: Option<TimescaleDbConfig>,
         shutdown: F,
     ) -> Result<RunReport, RuntimeError>
     where
@@ -2692,12 +2666,6 @@ impl SiteProcess {
                 let service = shared_service
                     .lock()
                     .map_err(|_| HttpConfigError::AccountInitialization)?;
-                if !service.is_file_backed() {
-                    return Err(ConfigError::Invalid(
-                        "http.manage_accounts requires a file-backed site database".into(),
-                    )
-                    .into());
-                }
                 let initialized = service.has_accounts()?;
                 drop(service);
                 if initialized {
@@ -2707,8 +2675,12 @@ impl SiteProcess {
                 }
             }
         };
-        let security =
-            security::SecurityRuntime::prepare(&self.config, self.config_path, &shared_service)?;
+        let security = security::SecurityRuntime::prepare(
+            &self.config,
+            self.config_path,
+            &shared_service,
+            database,
+        )?;
         let metric_notifier = metrics::prepare(&shared_service)?;
         let users = security.bind(users)?;
         let mut http_catalog = PointCatalog::new();
@@ -2906,6 +2878,10 @@ async fn wait_for_external_broker(address: SocketAddr) -> Result<bool, RuntimeEr
 }
 
 #[cfg(test)]
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2937,7 +2913,11 @@ mod tests {
 
     #[test]
     fn releasing_an_offline_batch_does_not_leave_later_claims_dispatching() {
-        let shared = iota_http::shared_service(SiteService::open_in_memory("lab").expect("site"));
+        let Some(db) = common::TestDb::new() else {
+            return;
+        };
+        let shared =
+            iota_http::shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("site"));
         let claimed = {
             let mut service = shared.lock().expect("service lock");
             onboard(&mut service, "fan-01", 1, 100);

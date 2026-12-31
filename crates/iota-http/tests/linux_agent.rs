@@ -1,5 +1,8 @@
 //! Site-scoped, read-only HTTP contracts for Linux Agent monitoring.
 
+mod common;
+use common::TestDb;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -79,9 +82,12 @@ async fn public_asset(app: &Router, uri: &str, mime: &str) -> String {
 
 #[tokio::test]
 async fn both_routers_serve_the_agent_workbench_without_exposing_credentials() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     for app in [
-        router(SiteService::open_in_memory("lab").unwrap(), TOKEN).unwrap(),
-        monitoring_router(SiteService::open_in_memory("lab").unwrap()),
+        router(db.service(), TOKEN).unwrap(),
+        monitoring_router(db.service()),
     ] {
         let html = public_asset(&app, "/", "text/html").await;
         for marker in [
@@ -117,7 +123,10 @@ async fn both_routers_serve_the_agent_workbench_without_exposing_credentials() {
 
 #[tokio::test]
 async fn monitoring_remains_available_when_draft_read_is_forbidden() {
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     service
         .record_linux_agent_status("host-01", "disk_low", 42)
         .unwrap();
@@ -145,7 +154,10 @@ async fn monitoring_remains_available_when_draft_read_is_forbidden() {
 
 #[tokio::test]
 async fn bearer_and_both_site_boundaries_precede_query_validation() {
-    let service = shared_service(SiteService::open_in_memory("lab").unwrap());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(db.service());
     let app_for = |site| {
         router_with_actor(
             service.clone(),
@@ -206,7 +218,10 @@ async fn bearer_and_both_site_boundaries_precede_query_validation() {
 
 #[tokio::test]
 async fn alert_pages_keep_ties_and_filter_inclusively_without_replaying_duplicates() {
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     for (agent, code, at) in [
         ("a", "disk_low", 10),
         ("b", "disk_low", 20),
@@ -273,7 +288,10 @@ async fn alert_pages_keep_ties_and_filter_inclusively_without_replaying_duplicat
 
 #[tokio::test]
 async fn alerts_have_a_bounded_default_page_and_reject_invalid_query_shapes() {
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     for at in 1..=51 {
         service
             .record_linux_agent_status("a", "degraded", at)

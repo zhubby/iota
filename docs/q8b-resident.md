@@ -1,6 +1,6 @@
 # P34 · Q8B 常驻接入与凭据撤销
 
-> 本文记录原 Mac 站点。当前使用[云端直连](q8b-cloud.md)，请勿同时启动旧中继或还原旧检查点。
+> 本文记录原 Mac 站点。实板证据来自存储切换前的旧站点，重建步骤使用现版 TimescaleDB 配置。当前使用[云端直连](q8b-cloud.md)，请勿同时启动旧中继或还原旧检查点。
 
 2026-12-29 在一台 Radxa Dragon Q8B（Ubuntu 26.04.1 LTS，Linux 7.0.11-10-qcom，aarch64）与 Apple Silicon 上的 OrbStack 完成实验室只读验收。站点为 `lab`。[工作台](http://127.0.0.1:18080/) 仅在本机回环地址开放。凭据、CA 台账、配置实例、数据库和验收记录保存在仓库外的私有目录。
 
@@ -34,13 +34,13 @@ docker exec iota-q8b-site-1 /bin/iota device-preflight \
   --client-key /etc/iota-tls/iota-site.key --timeout-ms 28000
 ```
 
-两项探针应为 200。外部 Broker 由 Compose 独立运行，`broker_required=false` 时嵌入监听器的状态不参与就绪判断。还要核对 `mqtt_ready` 和 `linux_agent_ready` 均为真、两路在线、序号持续递增和队列未过期。preflight 使用站点证书订阅，应看到 `manifest=true availability=true report=true ack=false command_published=false`。只读验收没有设备命令回执。
+两项探针应为 200。外部 Broker 由 Compose 独立运行，`broker_required=false` 时嵌入监听器的状态不参与就绪判断。还要核对 `database_ready`、`mqtt_ready` 和 `linux_agent_ready` 均为真、两路在线、序号持续递增和队列未过期。preflight 使用站点证书订阅，应看到 `manifest=true availability=true report=true ack=false command_published=false`。只读验收没有设备命令回执。
 
 板端核对 `systemctl is-active iota-linux-agent iota-thermal` 和 `systemctl is-enabled iota-linux-agent iota-thermal`。用 `stat -f -c '%a %S' /` 的两项乘积及 `/sys/class/thermal/thermal_zone0/{type,temp}` 与相近采样时间的报告比对。告警排查见[设备协议](device-protocol.md#启动与重连告警)。
 
 ## 实板证据
 
-本轮记录保存在 `$IOTA_HOME/receipts/`。事件号属于该实验室 SQLite 实例。保留独立的撤销、轮换记录以及测试时截取的脱敏日志。
+本轮记录保存在 `$IOTA_HOME/receipts/`。事件号属于当时的实验室 SQLite 实例，未在 TimescaleDB 站点复测。保留独立的撤销、轮换记录以及测试时截取的脱敏日志。
 
 | 检查 | 实测结果 | 记录 |
 |---|---|---|
@@ -109,4 +109,6 @@ docker compose -p iota-q8b -f examples/docker/compose.yaml -f examples/q8b/compo
 
 ## 停用和回退
 
-需要撤下本次部署时，先按 [P35 停用步骤](q8b-recovery.md#核查和故障处理)卸载续期任务，再在板端停止并禁用上述两个 unit。本机用 `launchctl bootout "gui/$(id -u)/net.iota.q8b-ipc"` 卸载任务并将 plist 移出 LaunchAgents 目录，撤下专用 SSH 公钥。确认站点无在途写入后停站，保留 SQLite 及其日志、最新板端状态目录、CA 台账和两份验收记录。核对 `$IOTA_HOME/site.pre-q8b.toml` 的两路接入均关闭，再恢复到 `config/site.toml`。用两份 Compose 文件停止独立 Broker 并仅启动站点，核对探针、历史和设备离线状态。切勿恢复早期第 6 代状态或清空当前数据库。
+需要撤下本次部署时，先按 [P35 停用步骤](q8b-recovery.md#核查和故障处理)卸载续期任务，再在板端停止并禁用上述两个 unit。本机用 `launchctl bootout "gui/$(id -u)/net.iota.q8b-ipc"` 卸载任务并将 plist 移出 LaunchAgents 目录，撤下专用 SSH 公钥。确认站点无在途写入后停站，备份当前 TimescaleDB，保留最新板端状态目录、CA 台账和两份验收记录。旧 SQLite 资料单独封存。
+
+恢复配置前，核对 `$IOTA_HOME/site.pre-q8b.toml` 已关闭两路接入，且仅用 `database_url_file = "/run/secrets/timescaledb_url"` 指向当前 TimescaleDB。旧配置需先更新，再安装到 `config/site.toml`。用两份 Compose 文件停止独立 Broker，保留数据库服务并启动站点，核对探针、历史和设备离线状态。切勿恢复早期第 6 代状态或清空当前数据库。

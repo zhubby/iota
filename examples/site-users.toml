@@ -2,7 +2,7 @@
 # 修改角色、替换令牌或停用账号后重启站点。不要将旧身份或令牌重新分配给其他人。
 [site]
 id = "lab"
-database_path = "site-users.sqlite"
+database_url_env = "IOTA_TIMESCALE_URL"
 
 [http]
 bind = "127.0.0.1:8080"

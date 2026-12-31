@@ -1,15 +1,13 @@
 //! Handling records must survive replays, process restarts and concurrent operators.
 
-use super::{schema_objects, temporary_path};
+use crate::{common, faults};
 use iota_storage::{
     AlertAction::{self, Acknowledge, Note, Resolve},
     AlertChange,
     AlertStatus::{Acknowledged, Open, Resolved},
-    HealthAlertQuery, SiteHealthAlert, SqliteSiteStore, StorageError,
+    HealthAlertQuery, PostgresSiteStore, SiteHealthAlert, StorageError,
 };
-use rusqlite::Connection;
 use std::{
-    fs,
     sync::{Arc, Barrier},
     thread,
 };
@@ -33,107 +31,43 @@ fn change(action: AlertAction, revision: u64, key: &str, note: &str) -> AlertCha
 }
 
 #[test]
-fn v7_migration_preserves_originals_and_rolls_back_on_failure() {
-    let path = temporary_path();
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TABLE iota_schema(version INTEGER NOT NULL);
-         INSERT INTO iota_schema VALUES(7);
-         CREATE TABLE site_health_alerts(
-             site_id TEXT NOT NULL, agent_id TEXT NOT NULL, code TEXT NOT NULL,
-             occurred_at_ms INTEGER NOT NULL,
-             PRIMARY KEY(site_id, agent_id, code, occurred_at_ms));
-         INSERT INTO site_health_alerts VALUES('lab','host','disk_low',100);
-         CREATE TRIGGER fail_upgrade BEFORE UPDATE ON iota_schema
-         BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;",
-    )
-    .unwrap();
-    let initial = schema_objects(&db);
-    let version = || {
-        db.query_row("SELECT version FROM iota_schema", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap()
-    };
-    assert!(SqliteSiteStore::open(&path).is_err());
-    assert_eq!(schema_objects(&db), initial);
-    assert_eq!(version(), 7);
-    db.execute_batch("DROP TRIGGER fail_upgrade").unwrap();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    assert_eq!(version(), iota_storage::SCHEMA_VERSION);
-    let original = alert("lab", "host", "disk_low");
-    let query = HealthAlertQuery::default();
-    let page = store.query_alert_overview("lab", &query, None).unwrap();
-    assert_eq!((page.items[0].status, page.items[0].revision), (Open, 0));
-    assert!(
-        store
-            .alert_audit(&original, None, 20)
-            .unwrap()
-            .items
-            .is_empty()
-    );
-    let first = change(Acknowledge, 0, "first", "");
-    let entry = store
-        .record_alert_action(&original, &first, "operator", 20)
-        .unwrap();
-    drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    store.append_health_alert(&original).unwrap();
-    assert_eq!(
-        store.query_health_alerts("lab", &query).unwrap().items,
-        std::slice::from_ref(&original)
-    );
-    assert_eq!(
-        store
-            .record_alert_action(&original, &first, "operator", 50)
-            .unwrap(),
-        entry
-    );
-    assert_eq!(
-        store.alert_audit(&original, None, 20).unwrap().items,
-        [entry]
-    );
-    assert!(store.persisted("lab").unwrap().events.is_empty());
-    assert!(store.claim_pending("lab", 200, 5).unwrap().is_empty());
-    drop(store);
-    drop(db);
-    fs::remove_file(path).unwrap();
-}
-
-#[test]
 fn actions_are_append_only_and_a_suppressed_insert_never_reports_success() {
-    let path = temporary_path();
-    let db = Connection::open(&path).unwrap();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = faults::client(&fixture);
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let id = alert("lab", "host", "degraded");
     store.append_health_alert(&id).unwrap();
     let ack = change(Acknowledge, 0, "ack", "正在调查");
-    db.execute_batch(
-        "CREATE TRIGGER ignore_action BEFORE INSERT ON site_health_alert_audit
-         BEGIN SELECT RAISE(IGNORE); END;",
+    db.batch_execute(
+        "CREATE TRIGGER ignore_action BEFORE INSERT ON site_health_alert_audit FOR EACH ROW EXECUTE FUNCTION skip_write();",
     )
     .unwrap();
     assert!(store.record_alert_action(&id, &ack, "ops", 70).is_err());
     assert!(store.alert_audit(&id, None, 1).unwrap().items.is_empty());
-    db.execute_batch("DROP TRIGGER ignore_action").unwrap();
+    db.batch_execute("DROP TRIGGER ignore_action ON site_health_alert_audit")
+        .unwrap();
     let entry = store.record_alert_action(&id, &ack, "ops", 80).unwrap();
     for sql in [
         "UPDATE site_health_alert_audit SET note='changed'",
         "DELETE FROM site_health_alert_audit",
-        "INSERT OR REPLACE INTO site_health_alert_audit VALUES('lab','host','degraded',100,1,'note','other',1,'new','x')",
-        "INSERT OR REPLACE INTO site_health_alert_audit VALUES('lab','host','degraded',100,2,'note','other',1,'ack','x')",
+        "INSERT INTO site_health_alert_audit VALUES('lab','host','degraded',100,1,'note','other',1,'new','x')",
+        "INSERT INTO site_health_alert_audit VALUES('lab','host','degraded',100,2,'note','other',1,'ack','x')",
     ] {
-        assert!(db.execute(sql, []).is_err(), "{sql}");
+        assert!(db.execute(sql, &[]).is_err(), "{sql}");
     }
     assert_eq!(store.alert_audit(&id, None, 10).unwrap().items, [entry]);
-    drop(store);
-    drop(db);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn audit_uses_revision_order_and_exact_request_replay_even_after_resolution() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let id = alert("lab", "host", "disk_low");
     let ack = change(Acknowledge, 0, "ack", "");
     assert!(matches!(
@@ -203,7 +137,11 @@ fn audit_uses_revision_order_and_exact_request_replay_even_after_resolution() {
 
 #[test]
 fn overview_filters_before_paging_and_keeps_site_and_equal_time_identities_separate() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let open = alert("lab", "a", "low");
     let resolved = alert("lab", "a", "recovered");
     let handled = alert("lab", "b", "low");
@@ -266,7 +204,11 @@ fn overview_filters_before_paging_and_keeps_site_and_equal_time_identities_separ
 
 #[test]
 fn invalid_metadata_and_unbounded_pages_are_rejected_without_appending() {
-    let mut store = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let id = alert("lab", "a", "low");
     store.append_health_alert(&id).unwrap();
     for (request, actor) in [
@@ -305,14 +247,17 @@ fn invalid_metadata_and_unbounded_pages_are_rejected_without_appending() {
 
 #[test]
 fn two_connections_cannot_both_commit_the_same_base_revision() {
-    let path = temporary_path();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
     let id = alert("lab", "host", "disk_low");
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     store.append_health_alert(&id).unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let mut workers = vec![];
     for actor in ["alice", "bob"] {
-        let mut writer = SqliteSiteStore::open(&path).unwrap();
+        let mut writer = PostgresSiteStore::from_client(fixture.client());
         let start = barrier.clone();
         let key = id.clone();
         workers.push(thread::spawn(move || {
@@ -335,6 +280,4 @@ fn two_connections_cannot_both_commit_the_same_base_revision() {
     let history = store.alert_audit(&id, None, 10).unwrap();
     assert_eq!(history.items.len(), 1);
     assert_eq!(history.items[0].revision, 1);
-    drop(store);
-    fs::remove_file(path).unwrap();
 }

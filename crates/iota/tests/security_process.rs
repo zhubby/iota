@@ -1,6 +1,9 @@
 //! Real managed HTTP process, Unix reloads and a loopback-only notification sink.
 #![cfg(unix)]
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
 use std::{
     fs,
     net::TcpListener,
@@ -103,20 +106,47 @@ async fn read(client: &Client, api: &str, token: &str, path: &str) -> Value {
         .unwrap()
 }
 
-fn pending(db: &Path) -> i64 {
-    rusqlite::Connection::open(db)
+// Own both synchronous PostgreSQL clients outside Tokio, including during
+// unwinding. Every child and restart gets the same isolated schema.
+fn run_site_test(test: impl AsyncFnOnce(&Path, &mut postgres::Client)) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    db.init();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("database.url"))
         .unwrap()
-        .query_row("SELECT count(*) FROM http_auth_notifications", [], |row| {
-            row.get(0)
-        })
+        .write_all(db.url.as_bytes())
+        .unwrap();
+    let mut sql = db.client();
+    tokio::runtime::Runtime::new()
         .unwrap()
+        .block_on(test(dir, &mut sql));
 }
 
-#[tokio::test]
-async fn reload_is_atomic_and_activates_maintenance_without_restarting_http() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path();
-    let db = dir.join("site.sqlite");
+fn pending(db: &mut postgres::Client) -> i64 {
+    tokio::task::block_in_place(|| {
+        db.query_one(
+            "SELECT count(*) FROM http_auth_notifications WHERE site_id='lab'",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+    })
+}
+
+#[test]
+fn reload_is_atomic_and_activates_maintenance_without_restarting_http() {
+    run_site_test(run_reload);
+}
+
+async fn run_reload(dir: &Path, db: &mut postgres::Client) {
     let admin = iota_http::generate_token().unwrap();
     let secret = iota_http::generate_token().unwrap();
     let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -148,7 +178,7 @@ async fn reload_is_atomic_and_activates_maintenance_without_restarting_http() {
         r#"
 [site]
 id="lab"
-database_path="site.sqlite"
+database_url_file="database.url"
 [http]
 bind="{address}"
 manage_accounts=true
@@ -209,7 +239,7 @@ session_ttl_secs=60"#
     );
     for invalid in [
         updated.replace("source_limit=2", "source_limit=0"),
-        updated.replace("site.sqlite", "wrong.sqlite"),
+        updated.replace("database.url", "wrong.url"),
         updated.replace("WEBHOOK_AUTH", "MISSING_SECRET"),
         updated.replace("127.0.0.1\",", "0.0.0.0/0\","),
         updated.replace("keep_last=1", "keep_last=0"),
@@ -222,7 +252,7 @@ session_ttl_secs=60"#
             first
         );
         assert!(!dir.join("private-snapshots").exists());
-        assert!(!dir.join("wrong.sqlite").exists());
+        assert!(!dir.join("wrong.url").exists());
     }
     site.reload(dir, &updated, "reloaded, revision 2").await;
     let decisions = read(&client, &api, session, "security/policy-audit").await;
@@ -333,7 +363,7 @@ session_ttl_secs=60"#
             .contains("retry scheduled")
     })
     .await;
-    assert_eq!(pending(&db), 1);
+    assert_eq!(pending(db), 1);
     let monitor = read(&client, &api, session, "security/status").await;
     assert_eq!(monitor["queue"]["waiting"], 1);
     assert_eq!(monitor["queue"]["retried"], 1);
@@ -375,7 +405,7 @@ session_ttl_secs=60"#
     }
     // A pending delivery stays bound to its original endpoint across a restart.
     let restarted = Process::start(dir, &address, &admin, &secret).await;
-    assert_eq!(pending(&db), 1);
+    assert_eq!(pending(db), 1);
     let paused = read(&client, &api, session, "security/status").await;
     assert_eq!(paused["queue"]["paused"], 1);
     let history = read(&client, &api, session, "security/policy-audit?limit=2").await;
@@ -393,7 +423,7 @@ session_ttl_secs=60"#
             .status(),
         429
     );
-    until(|| pending(&db) == 0).await;
+    until(|| pending(db) == 0).await;
     let monitor = read(&client, &api, session, "security/status").await;
     assert_eq!(monitor["queue"]["total"], 0);
     let recovered = read(&client, &api, session, "security/incidents").await;
@@ -416,10 +446,12 @@ session_ttl_secs=60"#
     }
 }
 
-#[tokio::test]
-async fn archive_outage_recovers_independently_of_handling_and_reload_requires_durable_audit() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
+#[test]
+fn archive_outage_recovers_independently_of_handling_and_reload_requires_durable_audit() {
+    run_site_test(run_archive_outage);
+}
+
+async fn run_archive_outage(dir: &Path, db: &mut postgres::Client) {
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -430,7 +462,13 @@ async fn archive_outage_recovers_independently_of_handling_and_reload_requires_d
         r#"
 [site]
 id="lab"
-database_path="site.sqlite"
+database_url_file="database.url"
+[mqtt]
+enabled=false
+[broker]
+enabled=false
+[linux_agent]
+enabled=false
 [http]
 bind="{address}"
 manage_accounts=true
@@ -484,8 +522,15 @@ interval_secs=86400
     assert!(failed["archive"]["last_success_at_ms"].is_null());
     assert!(!logs().contains("private-archive-test"));
     drop(lock);
+    // A reload may change scheduling, but cannot redirect the export to a
+    // different database by replacing the file that supplied the initial URL.
+    let url_path = dir.join("database.url");
+    let original = dir.join("original.url");
+    fs::rename(&url_path, &original).unwrap();
+    fs::write(&url_path, "invalid replacement").unwrap();
     site.reload(dir, &config, "reloaded, revision 3").await;
     until(|| logs().contains("automatic audit snapshot verified")).await;
+    fs::rename(&original, &url_path).unwrap();
     let status = read(&client, &api, &admin, "security/status").await;
     assert_eq!(status["archive"]["consecutive_failures"], 0);
     assert_eq!(
@@ -509,8 +554,16 @@ interval_secs=86400
         .unwrap()
         .error_for_status()
         .unwrap();
-    let db = rusqlite::Connection::open(dir.join("site.sqlite")).unwrap();
-    db.execute_batch("CREATE TRIGGER block_policy BEFORE INSERT ON security_policy_audit BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let paths: Vec<_> = fs::read_dir(&snapshots)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(paths.len(), 1);
+    iota_site_runtime::archive::verify(&paths[0]).unwrap();
+    tokio::task::block_in_place(|| db.batch_execute(
+        "CREATE FUNCTION skip_policy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$;
+         CREATE TRIGGER block_policy BEFORE INSERT ON security_policy_audit FOR EACH ROW EXECUTE FUNCTION skip_policy()"
+    )).unwrap();
     let candidate = config.replace("interval_secs=86400", "interval_secs=7200");
     site.reload(
         dir,
@@ -538,7 +591,10 @@ interval_secs=86400
         .unwrap();
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("security policy audit unavailable"));
-    db.execute_batch("DROP TRIGGER block_policy").unwrap();
+    tokio::task::block_in_place(|| {
+        db.batch_execute("DROP TRIGGER block_policy ON security_policy_audit")
+    })
+    .unwrap();
     let restarted = Process::start(dir, &address, &admin, "").await;
     let history = read(&client, &api, &admin, &format!("{path}/audit")).await;
     assert_eq!(history["items"][0]["status"], "resolved");
@@ -549,13 +605,62 @@ interval_secs=86400
         history["items"][0]["changed_fields"],
         json!(["archive_interval_secs"])
     );
+    // A fresh failure after publication must survive a restart when the
+    // existing snapshot is still within the interval.
+    let lock = fs::File::open(&snapshots).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    restarted
+        .reload(dir, &candidate, "reloaded, revision 2")
+        .await;
+    until(|| logs().contains("maintenance failed")).await;
+    let outage = read(&client, &api, &admin, "security/status").await;
+    assert_eq!(outage["archive"]["consecutive_failures"], 1);
     restarted.stop().await;
+    drop(lock);
+    let waiting = Process::start(dir, &address, &admin, "").await;
+    waiting.stop().await;
+    assert!(!logs().contains("automatic audit snapshot verified"));
+    tokio::task::block_in_place(|| {
+        let row = db
+            .query_one(
+                "SELECT consecutive_failures, last_success_at_ms,
+             (SELECT count(*) FROM security_incidents WHERE site_id='lab'
+              AND kind='archive_failure' AND recovered_at_ms IS NULL)
+             FROM security_archive_status WHERE site_id='lab'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1);
+        assert_eq!(
+            row.get::<_, i64>(1),
+            status["archive"]["last_success_at_ms"].as_i64().unwrap()
+        );
+        assert_eq!(row.get::<_, i64>(2), 1);
+    });
+    let rotating = Process::start(dir, &address, &admin, "").await;
+    let frequent = candidate.replace("interval_secs=7200", "interval_secs=1\nkeep_last=1");
+    rotating
+        .reload(dir, &frequent, "reloaded, revision 2")
+        .await;
+    until(|| logs().contains("automatic audit snapshot verified")).await;
+    assert!(!paths[0].exists());
+    let status = read(&client, &api, &admin, "security/status").await;
+    assert_eq!(status["archive"]["consecutive_failures"], 0);
+    rotating.stop().await;
+    let retained = fs::read_dir(&snapshots)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(retained.len(), 1);
+    iota_site_runtime::archive::verify(&retained[0]).unwrap();
 }
 
-#[tokio::test]
-async fn held_notification_survives_restart_and_reaches_the_original_sink_only_on_manual_release() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path();
+#[test]
+fn held_notification_survives_restart_and_reaches_the_original_sink_only_on_manual_release() {
+    run_site_test(run_held_notification);
+}
+
+async fn run_held_notification(dir: &Path, db: &mut postgres::Client) {
     let admin = iota_http::generate_token().unwrap();
     let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = TcpListener::bind("127.0.0.1:0")
@@ -567,7 +672,7 @@ async fn held_notification_survives_restart_and_reaches_the_original_sink_only_o
         r#"
 [site]
 id="lab"
-database_path="site.sqlite"
+database_url_file="database.url"
 [http]
 bind="{address}"
 manage_accounts=true
@@ -627,11 +732,13 @@ max_attempts=1
     assert_eq!(held["items"][0]["id"], 1);
     process.stop().await;
     // A second, old incident becomes overdue while the service is stopped.
-    let db = dir.join("site.sqlite");
-    iota_storage::SqliteSiteStore::open_for_recovery(&db)
-        .unwrap()
-        .record_archive_result("lab", 10, false)
-        .unwrap();
+    tokio::task::block_in_place(|| {
+        let url = fs::read_to_string(dir.join("database.url")).unwrap();
+        let client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        iota_storage::PostgresSiteStore::from_client(client)
+            .record_archive_result("lab", 10, false)
+            .unwrap();
+    });
     let process = Process::start(dir, &address, &admin, "").await;
     let overdue = read(
         &client,
@@ -683,7 +790,7 @@ max_attempts=1
         .json()
         .await
         .unwrap();
-    until(|| pending(&db) == 0).await;
+    until(|| pending(db) == 0).await;
     let replay: Value = release()
         .send()
         .await
@@ -713,11 +820,12 @@ max_attempts=1
     assert_eq!(seen[0], seen[1]);
 }
 
-#[tokio::test]
-async fn escalation_webhook_freezes_deadlines_and_replays_only_the_requested_stage() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path();
-    let db = dir.join("site.sqlite");
+#[test]
+fn escalation_webhook_freezes_deadlines_and_replays_only_the_requested_stage() {
+    run_site_test(run_escalation);
+}
+
+async fn run_escalation(dir: &Path, db: &mut postgres::Client) {
     let admin = iota_http::generate_token().unwrap();
     let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = TcpListener::bind("127.0.0.1:0")
@@ -729,7 +837,7 @@ async fn escalation_webhook_freezes_deadlines_and_replays_only_the_requested_sta
         r#"
 [site]
 id="lab"
-database_path="site.sqlite"
+database_url_file="database.url"
 [http]
 bind="{address}"
 manage_accounts=true
@@ -836,11 +944,11 @@ notify=true
     assert_eq!(retry().send().await.unwrap().status(), 409);
     process.reload(dir, &updated, "reloaded, revision 4").await;
     retry().send().await.unwrap().error_for_status().unwrap();
-    until(|| pending(&db) == 0).await;
+    until(|| pending(db) == 0).await;
     let receipt:Value=client.post(format!("{api}/security/incidents/{}/actions",incident["id"]))
         .bearer_auth(&admin).json(&json!({"action":"acknowledge","expected_revision":0,"request_id":"ack","note":"private"}))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    until(|| deliveries.lock().unwrap().len() >= 3 && pending(&db) == 0).await;
+    until(|| deliveries.lock().unwrap().len() >= 3 && pending(db) == 0).await;
     process.stop().await;
     let process = Process::start(dir, &address, &admin, "").await;
     let stats = read(&client, &api, &admin, "security/incident-stats").await;
@@ -848,7 +956,7 @@ notify=true
     assert_eq!(stats["acknowledged"], 1);
     assert_eq!(stats["ack_overdue"], 1);
     assert_eq!(stats["resolution_overdue"], 1);
-    assert_eq!(pending(&db), 0);
+    assert_eq!(pending(db), 0);
     process.stop().await;
     handler.abort();
     let seen = deliveries.lock().unwrap();

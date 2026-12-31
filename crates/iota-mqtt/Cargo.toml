@@ -20,3 +20,5 @@ thiserror.workspace = true
 iota-broker.workspace = true
 iota-site-service.workspace = true
 iota-storage.workspace = true
+postgres.workspace = true
+tokio.workspace = true

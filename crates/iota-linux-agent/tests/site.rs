@@ -1,7 +1,11 @@
-//! Exercise the standalone Agent against the real site worker and SQLite store.
+//! Exercise the standalone Agent against the real site worker and TimescaleDB store.
 
 #![cfg(unix)]
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
+use common::TestDb;
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
@@ -95,7 +99,7 @@ async fn wait_for(label: &str, mut check: impl FnMut() -> bool) {
 }
 
 fn test_directory() -> tempfile::TempDir {
-    // Keep the socket name short on macOS. State and SQLite are outside the
+    // Keep the socket name short on macOS. Agent state lives outside the
     // read-only sample directory, which must remain untouched by the Agent.
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let root = dir.path();
@@ -119,15 +123,14 @@ struct Site {
 }
 
 impl Site {
-    fn start(root: &Path) -> Self {
-        Self::start_on(root, "agent.sock")
+    fn start(root: &Path, db: &TestDb) -> Self {
+        Self::start_on(root, db, "agent.sock")
     }
 
-    fn start_on(root: &Path, socket_name: &str) -> Self {
-        let database = root.join("site.sqlite");
+    fn start_on(root: &Path, db: &TestDb, socket_name: &str) -> Self {
         let socket = root.join(socket_name);
         let mut config = SiteConfig::default();
-        config.site.database_path = database.clone();
+        config.site.database_url = Some(db.url.clone());
         config.http.bind.set_port(0);
         config.linux_agent.enabled = true;
         config.linux_agent.socket_mode = 0o660;
@@ -141,7 +144,7 @@ impl Site {
         });
         let site = SiteProcess::new(config).unwrap();
         let health = site.health();
-        let service = shared_service(SiteService::open(&database, "lab").unwrap());
+        let service = shared_service(SiteService::open_timescaledb(&db.url, "lab").unwrap());
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(site.run_until_with_shared_service(
             Arc::clone(&service),
@@ -171,10 +174,13 @@ impl Site {
 
 #[tokio::test]
 async fn disk_agent_reports_read_only_samples_and_recovers_across_restart() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = test_directory();
     let root = dir.path();
     let socket = root.join("agent.sock");
-    let site = Site::start(root);
+    let site = Site::start(root, &db);
     let service = &site.service;
     // Change thresholds between runs instead of consuming disk space.
     let mut boot_ids = Vec::new();
@@ -219,7 +225,7 @@ async fn disk_agent_reports_read_only_samples_and_recovers_across_restart() {
         .await;
     }
     site.stop().await;
-    let mut reopened = SiteService::open(root.join("site.sqlite"), "lab").unwrap();
+    let mut reopened = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     let alerts = reopened.linux_agent_health().unwrap();
     assert!(alerts.iter().all(|a| a.agent_id == "host-01"));
     let codes: Vec<_> = alerts
@@ -257,12 +263,15 @@ async fn disk_agent_reports_read_only_samples_and_recovers_across_restart() {
 
 #[tokio::test]
 async fn missing_path_takes_device_offline_without_inventing_samples_or_recovery() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = test_directory();
     let root = dir.path();
     let sample = root.join("sample");
     let moved = root.join("moved");
     let agent = Agent::start(root, 1, 2);
-    let site = Site::start(root);
+    let site = Site::start(root, &db);
     let snapshot = || site.service.lock().unwrap().snapshot(None);
     wait_for("first sample", || {
         snapshot()
@@ -308,12 +317,15 @@ async fn missing_path_takes_device_offline_without_inventing_samples_or_recovery
 
 #[tokio::test]
 async fn running_agent_renews_session_and_replays_low_alert_once_when_site_restarts() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = test_directory();
     let root = dir.path();
     let agent = Agent::start(root, u64::MAX - 1, u64::MAX);
     let mut boot = None;
     for _ in 0..2 {
-        let site = Site::start(root);
+        let site = Site::start(root, &db);
         wait_for("fresh session", || {
             let service = site.service.lock().unwrap();
             service
@@ -332,7 +344,7 @@ async fn running_agent_renews_session_and_replays_low_alert_once_when_site_resta
         site.stop().await;
     }
     agent.stop().await;
-    let reopened = SiteService::open(root.join("site.sqlite"), "lab").unwrap();
+    let reopened = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     assert_eq!(
         reopened
             .linux_agent_health()
@@ -396,6 +408,9 @@ async fn agent_closes_session_on_unexpected_input_and_accepts_a_new_reader() {
 
 #[tokio::test]
 async fn first_read_failure_is_recorded_before_site_connects_and_never_reports_zero() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = test_directory();
     let root = dir.path();
     fs::rename(root.join("sample"), root.join("moved")).unwrap();
@@ -412,7 +427,7 @@ async fn first_read_failure_is_recorded_before_site_connects_and_never_reports_z
         recorded.is_some()
     })
     .await;
-    let site = Site::start(root);
+    let site = Site::start(root, &db);
     wait_for("the original degraded event", || {
         site.service
             .lock()
@@ -474,6 +489,9 @@ async fn next_alert(socket: &mut UnixStream, decoder: &mut LinuxAgentIpcDecoder)
 
 #[tokio::test]
 async fn offline_transitions_resume_at_first_unconfirmed_alert_after_both_processes_restart() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = test_directory();
     let root = dir.path();
     let agent = Agent::start(root, u64::MAX - 1, u64::MAX);
@@ -496,7 +514,7 @@ async fn offline_transitions_resume_at_first_unconfirmed_alert_after_both_proces
     let relay_path = root.join("relay.sock");
     let relay = tokio::net::UnixListener::bind(&relay_path).unwrap();
     fs::set_permissions(&relay_path, fs::Permissions::from_mode(0o660)).unwrap();
-    let site = Site::start_on(root, "relay.sock");
+    let site = Site::start_on(root, &db, "relay.sock");
     let (mut site_side, _) = timeout(DEADLINE, relay.accept()).await.unwrap().unwrap();
     let mut agent_side = UnixStream::connect(root.join("agent.sock")).await.unwrap();
     let mut decoder = LinuxAgentIpcDecoder::new();
@@ -525,7 +543,7 @@ async fn offline_transitions_resume_at_first_unconfirmed_alert_after_both_proces
     site.stop().await;
     agent.stop().await;
     let agent = Agent::start(root, 1, 2);
-    let site = Site::start(root);
+    let site = Site::start(root, &db);
     wait_pending(root, 0).await;
     wait_for("current report", || {
         site.service
@@ -539,7 +557,7 @@ async fn offline_transitions_resume_at_first_unconfirmed_alert_after_both_proces
     .await;
     agent.stop().await;
     site.stop().await;
-    let mut db = SiteService::open(root.join("site.sqlite"), "lab").unwrap();
+    let mut db = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     let alerts = db
         .linux_agent_health()
         .unwrap()
@@ -560,6 +578,9 @@ async fn offline_transitions_resume_at_first_unconfirmed_alert_after_both_proces
 
 #[tokio::test]
 async fn timeout_and_previous_session_receipt_leave_unsent_and_inflight_alerts_intact() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = test_directory();
     let root = dir.path();
     let agent = Agent::with_timeout(root, u64::MAX - 1, u64::MAX, 650);
@@ -598,7 +619,7 @@ async fn timeout_and_previous_session_receipt_leave_unsent_and_inflight_alerts_i
         .unwrap()
         .unwrap();
     assert_eq!(pending(root).unwrap(), backlog);
-    let site = Site::start(root);
+    let site = Site::start(root, &db);
     wait_pending(root, 0).await;
     assert_eq!(
         site.service

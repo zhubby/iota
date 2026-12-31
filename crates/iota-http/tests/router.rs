@@ -1,5 +1,8 @@
 //! Site HTTP router contract tests.
 
+mod common;
+use common::TestDb;
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -10,22 +13,10 @@ use iota_flow_graph::{NumericRange, PointBinding, PointCatalog, ValueKind};
 use iota_http::router;
 use iota_site_service::SiteService;
 use iota_storage::{FlowRunPathEntry, FlowRunRecord, FlowRunState};
-use std::{
-    fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tower::ServiceExt;
 
 const MANIFEST: &[u8] = br#"{"revision":1,"points":{"power":{"type":"boolean","access":"rw"},"rpm":{"type":"number","unit":"rpm","min":0,"access":"r"}}}"#;
-
-fn temporary_path() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    std::env::temp_dir().join(format!("iota-http-{nanos}.sqlite"))
-}
 
 async fn response_for(app: axum::Router, request: Request<Body>) -> Response<Body> {
     app.oneshot(request).await.expect("response")
@@ -153,7 +144,10 @@ fn workflow_router_from_service(service: SiteService) -> axum::Router {
 
 #[tokio::test]
 async fn queries_require_bearer_token_and_return_site_snapshot() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     service
         .ingest(100, "iota/v1/lab/fan-01/manifest", MANIFEST)
         .expect("manifest");
@@ -190,7 +184,10 @@ async fn queries_require_bearer_token_and_return_site_snapshot() {
 
 #[tokio::test]
 async fn devices_return_sample_time_and_values_including_false_and_zero() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     service
         .ingest(100, "iota/v1/lab/fan-01/manifest", MANIFEST)
         .expect("manifest");
@@ -230,7 +227,10 @@ async fn devices_return_sample_time_and_values_including_false_and_zero() {
 
 #[tokio::test]
 async fn wrong_site_is_not_disclosed() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let app = router(service, "local-test-token").expect("router");
     let response = response_for(
         app,
@@ -246,7 +246,10 @@ async fn wrong_site_is_not_disclosed() {
 
 #[tokio::test]
 async fn command_status_is_read_only_and_hides_payload() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     service
         .ingest(100, "iota/v1/lab/fan-01/manifest", MANIFEST)
         .expect("manifest");
@@ -303,8 +306,9 @@ async fn command_status_is_read_only_and_hides_payload() {
     .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
+    let fresh = TestDb::new_async().await.unwrap();
     let recreated = response_for(
-        workflow_router(SiteService::open_in_memory("lab").expect("service")),
+        workflow_router(fresh.service()),
         json_request(
             "/api/v1/sites/lab/drafts",
             axum::http::Method::POST,
@@ -317,7 +321,10 @@ async fn command_status_is_read_only_and_hides_payload() {
 
 #[tokio::test]
 async fn flow_runs_are_read_only_and_require_bearer_authorization() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     service
         .save_flow_run(&FlowRunRecord {
             site_id: "lab".into(),
@@ -386,7 +393,8 @@ async fn flow_runs_are_read_only_and_require_bearer_authorization() {
 
 #[test]
 fn blank_token_is_rejected_at_router_construction() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let service = db.service();
     assert!(matches!(
         router(service, ""),
         Err(iota_http::HttpConfigError::EmptyToken)
@@ -395,7 +403,10 @@ fn blank_token_is_rejected_at_router_construction() {
 
 #[tokio::test]
 async fn health_and_readiness_report_lifecycle_without_credentials() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let health = iota_http::HealthState::new();
     let app =
         iota_http::router_with_health(service, "local-test-token", health.clone()).expect("router");
@@ -467,7 +478,10 @@ async fn health_and_readiness_report_lifecycle_without_credentials() {
 
 #[tokio::test]
 async fn readyz_requires_a_configured_broker_listener() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let health = iota_http::HealthState::new();
     let app =
         iota_http::router_with_health(service, "local-test-token", health.clone()).expect("router");
@@ -507,7 +521,10 @@ async fn readyz_requires_a_configured_broker_listener() {
 
 #[tokio::test]
 async fn readyz_reports_linux_agent_disconnect_as_unready() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let health = iota_http::HealthState::new();
     let app =
         iota_http::router_with_health(service, "local-test-token", health.clone()).expect("router");
@@ -534,7 +551,10 @@ async fn readyz_reports_linux_agent_disconnect_as_unready() {
 
 #[tokio::test]
 async fn approval_audit_and_publish_routes_are_authenticated_and_transactional() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let app = workflow_router(service);
     let draft = draft_json();
     let approval = approval_json();
@@ -642,7 +662,10 @@ async fn approval_audit_and_publish_routes_are_authenticated_and_transactional()
 
 #[tokio::test]
 async fn approval_routes_preserve_site_isolation_and_reject_invalid_draft() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let app = workflow_router(service);
     let wrong_site = response_for(
         app.clone(),
@@ -676,7 +699,10 @@ async fn approval_routes_preserve_site_isolation_and_reject_invalid_draft() {
 
 #[tokio::test]
 async fn approval_permissions_are_enforced_and_body_actor_is_ignored() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let shared = iota_http::shared_service(service);
     let actor = iota_http::ActorContext::with_permissions(
         "trusted-approver",
@@ -747,7 +773,10 @@ async fn approval_permissions_are_enforced_and_body_actor_is_ignored() {
 
 #[tokio::test]
 async fn actor_site_mismatch_is_hidden_as_not_found() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let actor = iota_http::ActorContext::administrator("operator", "other").expect("actor");
     let app = iota_http::router_with_actor(
         iota_http::shared_service(service),
@@ -771,7 +800,10 @@ async fn actor_site_mismatch_is_hidden_as_not_found() {
 
 #[tokio::test]
 async fn draft_routes_persist_validate_and_scope_by_trusted_actor() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let app = workflow_router(service);
     let saved = response_for(
         app.clone(),
@@ -837,9 +869,11 @@ async fn draft_routes_persist_validate_and_scope_by_trusted_actor() {
 
 #[tokio::test]
 async fn draft_and_approval_routes_restore_after_service_rebuild_and_replay_idempotently() {
-    let path = temporary_path();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     {
-        let app = workflow_router_from_service(SiteService::open(&path, "lab").expect("open"));
+        let app = workflow_router_from_service(db.service());
         let saved = response_for(
             app.clone(),
             json_request(
@@ -909,7 +943,7 @@ async fn draft_and_approval_routes_restore_after_service_rebuild_and_replay_idem
         assert_eq!(json["error"]["code"], "conflict");
     }
     {
-        let app = workflow_router_from_service(SiteService::open(&path, "lab").expect("reopen"));
+        let app = workflow_router_from_service(db.service());
         let loaded = response_for(
             app.clone(),
             Request::builder()
@@ -936,12 +970,13 @@ async fn draft_and_approval_routes_restore_after_service_rebuild_and_replay_idem
         let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(json.as_array().expect("array").len(), 1);
     }
-    fs::remove_file(path).expect("cleanup");
 }
 
 #[tokio::test]
 async fn publish_replay_after_http_router_rebuild_returns_stable_conflict() {
-    let path = temporary_path();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let approval = serde_json::json!({
         "draft_id": "draft-1",
         "approval": approval_json(),
@@ -949,7 +984,7 @@ async fn publish_replay_after_http_router_rebuild_returns_stable_conflict() {
         "policy_version": "policy-v1"
     });
     {
-        let app = workflow_router_from_service(SiteService::open(&path, "lab").expect("open"));
+        let app = workflow_router_from_service(db.service());
         let saved = response_for(
             app.clone(),
             json_request(
@@ -982,7 +1017,7 @@ async fn publish_replay_after_http_router_rebuild_returns_stable_conflict() {
         assert_eq!(published.status(), StatusCode::OK);
     }
     {
-        let app = workflow_router_from_service(SiteService::open(&path, "lab").expect("reopen"));
+        let app = workflow_router_from_service(db.service());
         let repeated = response_for(
             app.clone(),
             json_request(
@@ -1040,15 +1075,16 @@ async fn publish_replay_after_http_router_rebuild_returns_stable_conflict() {
             1
         );
     }
-    fs::remove_file(path).expect("cleanup");
 }
 
 #[tokio::test]
 async fn discard_and_revoke_conflicts_survive_http_router_rebuild() {
-    let path = temporary_path();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let draft = draft_json();
     {
-        let app = workflow_router_from_service(SiteService::open(&path, "lab").expect("open"));
+        let app = workflow_router_from_service(db.service());
         let saved = response_for(
             app.clone(),
             json_request(
@@ -1071,7 +1107,7 @@ async fn discard_and_revoke_conflicts_survive_http_router_rebuild() {
         assert_eq!(discarded.status(), StatusCode::NO_CONTENT);
     }
     {
-        let app = workflow_router_from_service(SiteService::open(&path, "lab").expect("reopen"));
+        let app = workflow_router_from_service(db.service());
         let repeated = response_for(
             app.clone(),
             json_request(
@@ -1093,12 +1129,11 @@ async fn discard_and_revoke_conflicts_survive_http_router_rebuild() {
         .await;
         assert_eq!(audit.status(), StatusCode::OK);
     }
-    fs::remove_file(path).expect("cleanup");
 
-    let path = temporary_path();
+    let db = TestDb::new_async().await.unwrap();
     let approval = approval_json();
     {
-        let app = workflow_router_from_service(SiteService::open(&path, "lab").expect("open"));
+        let app = workflow_router_from_service(db.service());
         let saved = response_for(
             app.clone(),
             json_request(
@@ -1136,7 +1171,7 @@ async fn discard_and_revoke_conflicts_survive_http_router_rebuild() {
         assert_eq!(revoked.status(), StatusCode::OK);
     }
     {
-        let app = workflow_router_from_service(SiteService::open(&path, "lab").expect("reopen"));
+        let app = workflow_router_from_service(db.service());
         let repeated = response_for(
             app,
             json_request(
@@ -1148,12 +1183,14 @@ async fn discard_and_revoke_conflicts_survive_http_router_rebuild() {
         .await;
         assert_eq!(repeated.status(), StatusCode::CONFLICT);
     }
-    fs::remove_file(path).expect("cleanup");
 }
 
 #[tokio::test]
 async fn approvals_and_publish_can_reference_only_a_persisted_draft() {
-    let app = workflow_router(SiteService::open_in_memory("lab").expect("service"));
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = workflow_router(db.service());
     let saved = response_for(
         app.clone(),
         json_request(
@@ -1196,7 +1233,10 @@ async fn approvals_and_publish_can_reference_only_a_persisted_draft() {
 
 #[tokio::test]
 async fn draft_read_permission_does_not_grant_draft_edit() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = db.service();
     let actor = iota_http::ActorContext::with_draft_permissions(
         "reader", "lab", false, true, false, false, false,
     )
@@ -1235,7 +1275,10 @@ async fn draft_read_permission_does_not_grant_draft_edit() {
 
 #[tokio::test]
 async fn draft_discard_is_owner_scoped_and_records_no_site_event() {
-    let app = workflow_router(SiteService::open_in_memory("lab").expect("service"));
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = workflow_router(db.service());
     let saved = response_for(
         app.clone(),
         json_request(
@@ -1316,7 +1359,10 @@ async fn draft_discard_is_owner_scoped_and_records_no_site_event() {
 
 #[tokio::test]
 async fn approval_revoke_is_audited_and_blocks_publish() {
-    let app = workflow_router(SiteService::open_in_memory("lab").expect("service"));
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = workflow_router(db.service());
     let saved = response_for(
         app.clone(),
         json_request(
@@ -1395,7 +1441,10 @@ async fn approval_revoke_is_audited_and_blocks_publish() {
 
 #[tokio::test]
 async fn approval_revoke_maps_permission_site_and_consumed_boundaries() {
-    let app = workflow_router(SiteService::open_in_memory("lab").expect("service"));
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = workflow_router(db.service());
     let saved = response_for(
         app.clone(),
         json_request(
@@ -1452,8 +1501,9 @@ async fn approval_revoke_maps_permission_site_and_consumed_boundaries() {
     let reader =
         iota_http::ActorContext::with_permissions("reader", "lab", false, false, false, false)
             .expect("actor");
+    let reader_db = TestDb::new_async().await.unwrap();
     let reader_app = iota_http::router_with_actor(
-        iota_http::shared_service(SiteService::open_in_memory("lab").expect("service")),
+        iota_http::shared_service(reader_db.service()),
         "token",
         iota_http::HealthState::new(),
         catalog(),
@@ -1496,7 +1546,10 @@ async fn approval_revoke_maps_permission_site_and_consumed_boundaries() {
 
 #[tokio::test]
 async fn discard_and_revoke_require_json_bodies_with_stable_errors() {
-    let app = workflow_router(SiteService::open_in_memory("lab").expect("service"));
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = workflow_router(db.service());
 
     let discard = response_for(
         app.clone(),
@@ -1535,11 +1588,10 @@ async fn discard_and_revoke_require_json_bodies_with_stable_errors() {
 
 #[tokio::test]
 async fn http_errors_have_stable_machine_readable_codes() {
-    let app = router(
-        SiteService::open_in_memory("lab").expect("service"),
-        "token",
-    )
-    .expect("router");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = router(db.service(), "token").expect("router");
     let response = response_for(
         app,
         Request::builder()
@@ -1559,7 +1611,10 @@ async fn http_errors_have_stable_machine_readable_codes() {
 
 #[tokio::test]
 async fn malformed_json_uses_the_same_error_envelope() {
-    let app = workflow_router(SiteService::open_in_memory("lab").expect("service"));
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = workflow_router(db.service());
     let response = response_for(
         app,
         Request::builder()
@@ -1581,7 +1636,10 @@ async fn malformed_json_uses_the_same_error_envelope() {
 
 #[tokio::test]
 async fn workbench_compose_simulate_approve_and_publish_use_server_owned_approval() {
-    let app = workflow_router(SiteService::open_in_memory("lab").expect("service"));
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = workflow_router(db.service());
     let compose = response_for(
         app.clone(),
         json_request(
@@ -1670,7 +1728,10 @@ async fn workbench_compose_simulate_approve_and_publish_use_server_owned_approva
 
 #[tokio::test]
 async fn workbench_uses_confirmed_device_catalog_over_static_fallback() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     service
         .ingest(100, "iota/v1/lab/fan-01/manifest", MANIFEST)
         .expect("fan manifest");
@@ -1726,10 +1787,13 @@ async fn workbench_uses_confirmed_device_catalog_over_static_fallback() {
 
 #[tokio::test]
 async fn workbench_reports_explicit_run_published_policy() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let actor = iota_http::ActorContext::administrator("operator-1", "lab").expect("actor");
     for run_published in [false, true] {
         let app = iota_http::router_with_actor_and_run_published(
-            iota_http::shared_service(SiteService::open_in_memory("lab").expect("service")),
+            iota_http::shared_service(db.service()),
             "local-test-token",
             iota_http::HealthState::new(),
             PointCatalog::new(),
@@ -1757,7 +1821,10 @@ async fn workbench_reports_explicit_run_published_policy() {
 
 #[tokio::test]
 async fn alert_only_compose_has_no_write_points_or_actions() {
-    let app = workflow_router(SiteService::open_in_memory("lab").expect("service"));
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = workflow_router(db.service());
     let response = response_for(
         app,
         json_request(
@@ -1796,9 +1863,9 @@ async fn alert_only_compose_has_no_write_points_or_actions() {
     );
 }
 
-fn team_router() -> (axum::Router, iota_http::SharedSiteService) {
+fn team_router(db: &TestDb) -> (axum::Router, iota_http::SharedSiteService) {
     use iota_http::{HealthState, Role, UserDirectory, router_with_users, shared_service};
-    let service = shared_service(SiteService::open_in_memory("lab").unwrap());
+    let service = shared_service(db.service());
     let users = UserDirectory::new(
         "lab",
         vec![
@@ -1825,9 +1892,12 @@ fn team_router() -> (axum::Router, iota_http::SharedSiteService) {
 
 #[tokio::test]
 async fn separate_users_own_approve_and_publish_one_draft_with_trusted_audit_identities() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     use axum::http::Method;
     use serde_json::{Value, json};
-    let (app, service) = team_router();
+    let (app, service) = team_router(&db);
     let send = |method, path: &str, data, token: &str| {
         response_for(
             app.clone(),
@@ -1956,6 +2026,9 @@ async fn separate_users_own_approve_and_publish_one_draft_with_trusted_audit_ide
 
 #[tokio::test]
 async fn only_an_approver_can_review_another_owners_exact_workbench_revision() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     use axum::http::Method;
     use serde_json::{Value, json};
     async fn success(response: Response<Body>) -> Value {
@@ -1967,7 +2040,7 @@ async fn only_an_approver_can_review_another_owners_exact_workbench_revision() {
         assert_eq!(status, StatusCode::OK, "{data}");
         data
     }
-    let (app, service) = team_router();
+    let (app, service) = team_router(&db);
     let send = |method, path: &str, data, token: &str| {
         response_for(
             app.clone(),

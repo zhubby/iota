@@ -1,5 +1,8 @@
 //! MQTT adapter contract tests using an in-memory broker substitute.
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
 use std::collections::VecDeque;
 
 use iota_device::{AdapterDisposition, AdapterLifecycle, OutboundCommand};
@@ -292,7 +295,10 @@ fn receive_frame_can_be_committed_to_site_service_after_adapter_validation() {
         .incoming
         .push_back(Ok(Some(frame("iota/v1/lab/fan-01/manifest", MANIFEST))));
     let ingress = adapter.receive_frame(10).unwrap().unwrap();
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    let mut service = SiteService::open_timescaledb(&db.url, "lab").unwrap();
     service.ingest_adapter_frame(ingress.frame).unwrap();
     assert_eq!(service.snapshot(None).devices[0].device_id, "fan-01");
 }
@@ -403,7 +409,10 @@ fn definite_publish_rejection_does_not_leave_stale_contract_command_evidence() {
 fn validated_mqtt_frames_and_outbox_dispatch_form_one_site_command_loop() {
     let mut adapter = adapter();
     adapter.connect().unwrap();
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    let mut service = SiteService::open_timescaledb(&db.url, "lab").unwrap();
 
     // The transport adapter validates each frame before the site service
     // persists it. This is the complete device onboarding path.
@@ -491,7 +500,10 @@ fn validated_mqtt_frames_and_outbox_dispatch_form_one_site_command_loop() {
 fn rejected_mqtt_frames_never_reach_site_persistence() {
     let mut adapter = adapter();
     adapter.connect().unwrap();
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    let mut service = SiteService::open_timescaledb(&db.url, "lab").unwrap();
 
     adapter
         .connection_mut()

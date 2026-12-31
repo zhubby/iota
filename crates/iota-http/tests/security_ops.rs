@@ -1,5 +1,8 @@
 //! Site-scoped monitoring and authenticated incident handling.
 
+mod common;
+use common::TestDb;
+
 use std::sync::Arc;
 
 use axum::{
@@ -12,7 +15,10 @@ use iota_http::{
     AuthPolicy, HealthState, Role, SecurityPolicy, UserDirectory, router_with_users, shared_service,
 };
 use iota_site_service::SiteService;
-use iota_storage::{PolicyFingerprints, PolicyRejection, PolicySummary, SqliteSiteStore};
+use iota_storage::{
+    DEFAULT_NOTIFICATION_ATTEMPTS, PolicyFingerprints, PolicyRejection, PolicySummary,
+    PostgresSiteStoreHandle, SiteStore,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -76,8 +82,8 @@ fn app(service: SiteService, managed: bool, destination: Option<&str>) -> Router
     .unwrap()
 }
 
-fn fixture(managed: bool) -> Router {
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+fn fixture(db: &TestDb, managed: bool) -> Router {
+    let mut service = db.service();
     seed(&mut service);
     app(service, managed, Some("a"))
 }
@@ -159,8 +165,12 @@ fn ack() -> Value {
 
 #[tokio::test]
 async fn managed_permissions_and_site_are_checked_before_input_or_incident_existence() {
-    let service = fixture(true);
-    let legacy = fixture(false);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = fixture(&db, true);
+    let legacy_db = TestDb::new_async().await.unwrap();
+    let legacy = fixture(&legacy_db, false);
     for (router, actor) in [(&legacy, "root"), (&service, "viewer"), (&service, "op")] {
         for suffix in [
             "/status",
@@ -214,9 +224,10 @@ async fn managed_permissions_and_site_are_checked_before_input_or_incident_exist
 
 #[tokio::test]
 async fn incident_filters_and_immutable_history_survive_restart_and_replay() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = directory.path().join("site.db");
-    let mut site = SiteService::open(&db, "lab").unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut site = db.service();
     seed(&mut site);
     let router = app(site, true, Some("a"));
     let status = get(&router, "/status").await;
@@ -277,7 +288,7 @@ async fn incident_filters_and_immutable_history_survive_restart_and_replay() {
     assert_eq!(get(&router, "/status").await, status);
     drop(router);
 
-    let router = app(SiteService::open(&db, "lab").unwrap(), true, None);
+    let router = app(db.service(), true, None);
     let paused = get(&router, "/status").await;
     assert_eq!(paused["queue"]["total"], 2);
     assert_eq!(paused["queue"]["paused"], 2);
@@ -334,10 +345,11 @@ async fn incident_filters_and_immutable_history_survive_restart_and_replay() {
 
 #[tokio::test]
 async fn threshold_delivery_retry_and_recovery_are_visible_without_exposing_the_destination() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = directory.path().join("site.db");
-    let router = app(SiteService::open(&db, "lab").unwrap(), true, Some("a"));
-    let worker = SqliteSiteStore::open(&db).unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let router = app(db.service(), true, Some("a"));
+    let mut worker = PostgresSiteStoreHandle::connect(&db.config()).unwrap();
     let invalid = || request("unknown", &format!("{BASE}/status"), None);
     for _ in 1..AuthPolicy::default().alert_threshold {
         call(&router, invalid(), 401).await;
@@ -360,21 +372,27 @@ async fn threshold_delivery_retry_and_recovery_are_visible_without_exposing_the_
 
     // Advance only the worker clock so the HTTP reader can see the lease and
     // retry delay without sleeping or contacting any external webhook.
-    let claim = |at| {
+    let claim = |worker: &mut PostgresSiteStoreHandle, at| {
         worker
-            .claim_auth_notification("lab", &"a".repeat(64), at)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &"a".repeat(64),
+                at,
+                DEFAULT_NOTIFICATION_ATTEMPTS,
+            )
             .unwrap()
             .unwrap()
     };
     let at = summary["queue"]["oldest_at_ms"].as_u64().unwrap() + 60_000;
-    let job = claim(at);
+    let job = claim(&mut worker, at);
     assert_eq!(get(&router, "/status").await["queue"]["in_flight"], 1);
     worker.finish_auth_notification(job, false).unwrap();
     let pending = get(&router, "/status").await;
     assert_eq!(pending["queue"]["retried"], 1);
     assert_eq!(pending["queue"]["waiting"], 1);
     let next = pending["queue"]["next_due_at_ms"].as_u64().unwrap();
-    worker.finish_auth_notification(claim(next), true).unwrap();
+    let retried = claim(&mut worker, next);
+    worker.finish_auth_notification(retried, true).unwrap();
     assert_eq!(get(&router, "/status").await["queue"]["total"], 0);
     let open = get(&router, "/incidents?status=open").await;
     assert_eq!(open["items"].as_array().unwrap().len(), 2);
@@ -387,10 +405,11 @@ async fn threshold_delivery_retry_and_recovery_are_visible_without_exposing_the_
 
 #[tokio::test]
 async fn automatic_recovery_keeps_an_open_incident_and_only_exposes_public_policy_fields() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = directory.path().join("site.db");
-    let router = app(SiteService::open(&db, "lab").unwrap(), true, None);
-    let mut worker = SqliteSiteStore::open(&db).unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let router = app(db.service(), true, None);
+    let mut worker = PostgresSiteStoreHandle::connect(&db.config()).unwrap();
     let policy = PolicySummary {
         window_secs: 60,
         alert_threshold: 5,
@@ -417,10 +436,10 @@ async fn automatic_recovery_keeps_an_open_incident_and_only_exposes_public_polic
         archive_directory: [4; 32],
     };
     let initial = worker
-        .record_policy_decision("lab", 1, 1, Ok((&policy, &private)))
+        .record_policy_with_destination("lab", 1, 1, Ok((&policy, &private)), None)
         .unwrap();
     let rejection = worker
-        .record_policy_decision("lab", 2, 1, Err(PolicyRejection::InvalidConfig))
+        .record_policy_with_destination("lab", 2, 1, Err(PolicyRejection::InvalidConfig), None)
         .unwrap();
     worker.record_archive_result("lab", 3, false).unwrap();
     worker.record_archive_result("lab", 4, false).unwrap();
@@ -466,7 +485,10 @@ async fn automatic_recovery_keeps_an_open_incident_and_only_exposes_public_polic
 
 #[tokio::test]
 async fn malformed_requests_have_stable_errors_and_leave_no_committed_history() {
-    let router = fixture(true);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let router = fixture(&db, true);
     for suffix in [
         "/status?destination=x",
         "/incidents?status=closed",
@@ -536,7 +558,10 @@ async fn malformed_requests_have_stable_errors_and_leave_no_committed_history() 
 
 #[tokio::test]
 async fn competing_acknowledgements_commit_once_but_audit_both_attempts() {
-    let router = fixture(true);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let router = fixture(&db, true);
     let send = |actor: &str| {
         let mut body = ack();
         body["request_id"] = json!(actor);
@@ -566,11 +591,12 @@ async fn competing_acknowledgements_commit_once_but_audit_both_attempts() {
 
 #[tokio::test]
 async fn manual_release_is_scoped_audited_and_idempotent_even_after_delivery() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("test.sqlite");
-    let mut service = SiteService::open(&db, "lab").unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     seed(&mut service);
-    let mut worker = SqliteSiteStore::open(&db).unwrap();
+    let mut worker = PostgresSiteStoreHandle::connect(&db.config()).unwrap();
     for (at, target) in [(1, "a"), (60_001, "b")] {
         let job = worker
             .claim_auth_notification_with_limit("lab", &target.repeat(64), at, 1)
@@ -596,7 +622,8 @@ async fn manual_release_is_scoped_audited_and_idempotent_even_after_delivery() {
     for actor in ["viewer", "op", "read"] {
         call(&router, retry(actor), 403).await;
     }
-    let legacy = fixture(false);
+    let legacy_db = TestDb::new_async().await.unwrap();
+    let legacy = fixture(&legacy_db, false);
     call(&legacy, retry("root"), 403).await;
     call(
         &legacy,
@@ -655,7 +682,12 @@ async fn manual_release_is_scoped_audited_and_idempotent_even_after_delivery() {
     let at = accepted["recorded_at_ms"].as_u64().unwrap();
     assert!(at > 1);
     let released = worker
-        .claim_auth_notification("lab", &"a".repeat(64), at)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &"a".repeat(64),
+            at,
+            DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     worker.finish_auth_notification(released, true).unwrap();
@@ -702,9 +734,10 @@ async fn manual_release_is_scoped_audited_and_idempotent_even_after_delivery() {
 
 #[tokio::test]
 async fn on_call_assignment_is_audited_replayable_and_independent_of_handling() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("site.sqlite");
-    let mut service = SiteService::open(&db, "lab").unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     seed(&mut service);
     let router = app(service, true, None);
     let path = format!("{BASE}/incidents/1/assignments");
@@ -731,7 +764,8 @@ async fn on_call_assignment_is_audited_replayable_and_independent_of_handling() 
         .await;
         call(&router, submit(actor), 403).await;
     }
-    let legacy = fixture(false);
+    let legacy_db = TestDb::new_async().await.unwrap();
+    let legacy = fixture(&legacy_db, false);
     call(&legacy, submit("root"), 403).await;
     call(&router, submit("unknown"), 401).await;
     call(
@@ -838,7 +872,7 @@ async fn on_call_assignment_is_audited_replayable_and_independent_of_handling() 
     )
     .await;
     drop(router);
-    let router = app(SiteService::open(&db, "lab").unwrap(), true, None);
+    let router = app(db.service(), true, None);
     assert_eq!(call(&router, submit("root"), 200).await, first);
     call(
         &router,
@@ -871,7 +905,10 @@ async fn on_call_assignment_is_audited_replayable_and_independent_of_handling() 
 
 #[tokio::test]
 async fn malformed_duty_filters_are_rejected_and_unknown_incidents_are_hidden() {
-    let router = fixture(true);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let router = fixture(&db, true);
     for suffix in [
         "/incidents?assignment=someone",
         "/incidents?assignment=mine&assignment=unassigned",
@@ -918,9 +955,10 @@ fn rotation() -> Value {
 
 #[tokio::test]
 async fn only_managed_administrators_publish_rotations_and_auditors_can_replay_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("duty.sqlite");
-    let open = || app(SiteService::open(&db, "lab").unwrap(), true, None);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let open = || app(db.service(), true, None);
     let router = open();
     let path = format!("{BASE}/duty-schedule");
     let post = |actor: &str, body| request(actor, &path, Some(body));
@@ -1001,8 +1039,12 @@ async fn only_managed_administrators_publish_rotations_and_auditors_can_replay_h
 
 #[tokio::test]
 async fn duty_endpoints_reject_invalid_inputs_and_check_permissions_before_access() {
-    let router = fixture(true);
-    let legacy = fixture(false);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let router = fixture(&db, true);
+    let legacy_db = TestDb::new_async().await.unwrap();
+    let legacy = fixture(&legacy_db, false);
     for (path, body) in [
         ("/duty-schedule", None),
         ("/duty-schedule", Some(rotation())),
@@ -1105,9 +1147,10 @@ async fn duty_endpoints_reject_invalid_inputs_and_check_permissions_before_acces
 
 #[tokio::test]
 async fn handovers_and_private_inbox_are_paginated_and_read_receipts_survive_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("inbox.sqlite");
-    let mut service = SiteService::open(&db, "lab").unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1192,7 +1235,7 @@ async fn handovers_and_private_inbox_are_paginated_and_read_receipts_survive_res
     assert_eq!(receipt["id"], message["id"]);
     assert!(receipt["read_at_ms"].as_u64().unwrap() >= message["recorded_at_ms"].as_u64().unwrap());
     drop(router);
-    let router = app(SiteService::open(&db, "lab").unwrap(), true, None);
+    let router = app(db.service(), true, None);
     assert_eq!(call(&router, read("oncall"), 200).await, receipt);
     let unread = call(&router, inbox("oncall", "?unread=true"), 200).await;
     assert_eq!(unread["items"], next["items"]);
@@ -1213,10 +1256,11 @@ async fn handovers_and_private_inbox_are_paginated_and_read_receipts_survive_res
 
 #[tokio::test]
 async fn rotation_and_fallback_are_linked_to_schedule_revisions_and_live_permissions() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("rotation.sqlite");
-    let router = app(SiteService::open(&path, "lab").unwrap(), true, None);
-    let mut worker = SqliteSiteStore::open_for_recovery(&path).unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let router = app(db.service(), true, None);
+    let mut worker = PostgresSiteStoreHandle::connect(&db.config()).unwrap();
     // Advance the maintenance worker on a virtual clock beyond publication
     // without sleeping or relying on how long the HTTP request took.
     let at = std::time::SystemTime::now()
@@ -1278,4 +1322,55 @@ async fn rotation_and_fallback_are_linked_to_schedule_revisions_and_live_permiss
     assert_eq!(pending["items"][0]["revision"], 0);
     assert_eq!(pending["items"][0]["assignee_id"], "root");
     assert_eq!(pending["items"][0]["ack_due_at_ms"], at + 301_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_routers_publish_one_rotation_and_return_the_same_first_read_receipt() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let first = fixture(&db, true);
+    let second = app(db.service(), true, Some("a"));
+    // Distinct site services ensure the database serializes both requests.
+    let parallel = |path: &str, body: Value, actor: &str| {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        [&first, &second].map(|router| {
+            let router = router.clone();
+            let req = request(actor, &format!("{BASE}{path}"), Some(body.clone()));
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                call(&router, req, 200).await
+            })
+        })
+    };
+    let mut schedule = rotation();
+    schedule["members"] = json!(["oncall"]);
+    let [a, b] = parallel("/duty-schedule", schedule, "root");
+    let published = a.await.unwrap();
+    assert_eq!(published, b.await.unwrap());
+    assert_eq!(published["revision"], 1);
+    assert_eq!(
+        get(&first, "/duty-schedule/history").await["items"],
+        json!([published])
+    );
+    assert_eq!(
+        get(&first, "/handovers").await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let inbox = || request("oncall", &format!("{BASE}/notifications"), None);
+    let messages = call(&second, inbox(), 200).await;
+    assert_eq!(messages["unread_count"], 2);
+    let id = &messages["items"][0]["id"];
+    let [a, b] = parallel(&format!("/notifications/{id}/read"), json!({}), "oncall");
+    let receipt = a.await.unwrap();
+    assert_eq!(receipt, b.await.unwrap());
+    assert!(receipt["read_at_ms"].is_u64());
+    let after = call(&first, inbox(), 200).await;
+    assert_eq!(after["unread_count"], 1);
+    assert_eq!(after["items"][0], receipt);
 }

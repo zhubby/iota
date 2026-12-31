@@ -1,18 +1,19 @@
 //! On-call handoff and incident timing use only a temporary store and caller time.
 
+mod common;
+#[path = "common/faults.rs"]
+mod faults;
 use std::{
     sync::{Arc, Barrier},
     thread,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use iota_storage::{
     AccountRecord, AlertAction, AlertChange, AssignmentChange, AuthPolicy, DutyScheduleChange,
-    IncidentStats, SqliteSiteStore, StorageError,
+    IncidentStats, PostgresSiteStore, StorageError,
 };
-use rusqlite::Connection;
 
-fn operators(store: &mut SqliteSiteStore) {
+fn operators(store: &mut PostgresSiteStore) {
     let admin = AccountRecord {
         actor_id: "root".into(),
         roles: vec!["admin".into()],
@@ -46,7 +47,7 @@ fn assignment(target: Option<&str>, rev: u64, request: &str) -> AssignmentChange
     }
 }
 
-fn handle(db: &mut SqliteSiteStore, id: u64, revision: u64, action: AlertAction, now: u64) {
+fn handle(db: &mut PostgresSiteStore, id: u64, revision: u64, action: AlertAction, now: u64) {
     db.handle_security_incident(
         "lab",
         id,
@@ -64,7 +65,11 @@ fn handle(db: &mut SqliteSiteStore, id: u64, revision: u64, action: AlertAction,
 
 #[test]
 fn reassignment_uses_live_eligibility_and_replays_only_the_original_command() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     db.record_archive_result("lab", 1, false).unwrap();
     db.record_archive_result("lab", 2, true).unwrap();
@@ -134,7 +139,11 @@ fn reassignment_uses_live_eligibility_and_replays_only_the_original_command() {
 
 #[test]
 fn deadlines_and_completed_stage_means_follow_opening_time_not_repeated_failures() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     for now in [2, 10, 22] {
         db.record_peer_failure(
@@ -229,27 +238,18 @@ fn deadlines_and_completed_stage_means_follow_opening_time_not_repeated_failures
     );
 }
 
-fn temporary_path(name: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "iota-duty-{name}-{}-{nanos}.sqlite",
-        std::process::id()
-    ))
-}
-
 #[test]
 fn competing_handoffs_are_serialized_and_a_suppressed_write_rolls_back_escalation() {
-    let path = temporary_path("manual");
-    let mut db = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     db.record_archive_result("lab", 7, false).unwrap();
-    let raw = Connection::open(&path).unwrap();
-    raw.execute_batch(
-        "CREATE TRIGGER block_assignment BEFORE INSERT ON security_incident_assignments
-        BEGIN SELECT RAISE(IGNORE); END;",
+    let mut raw = faults::client(&fixture);
+    raw.batch_execute(
+        "CREATE TRIGGER block_assignment BEFORE INSERT ON security_incident_assignments FOR EACH ROW EXECUTE FUNCTION skip_write();",
     )
     .unwrap();
     let first = assignment(Some("duty"), 0, "take");
@@ -261,10 +261,11 @@ fn competing_handoffs_are_serialized_and_a_suppressed_write_rolls_back_escalatio
         db.security_incidents("lab", None, None, 1).unwrap().items[0].escalated_at_ms,
         None
     );
-    raw.execute_batch("DROP TRIGGER block_assignment").unwrap();
+    raw.batch_execute("DROP TRIGGER block_assignment ON security_incident_assignments")
+        .unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let tasks = ["root", "duty"].map(|operator| {
-        let mut db = SqliteSiteStore::open_for_recovery(&path).unwrap();
+        let mut db = PostgresSiteStore::from_client(fixture.client());
         let barrier = Arc::clone(&barrier);
         thread::spawn(move || {
             let command = assignment(Some(operator), 0, operator);
@@ -284,17 +285,15 @@ fn competing_handoffs_are_serialized_and_a_suppressed_write_rolls_back_escalatio
     for mutation in [
         "DELETE FROM security_incident_assignments",
         "UPDATE security_incident_assignments SET recorded_at_ms=0",
-        "INSERT OR REPLACE INTO security_incident_assignments SELECT * FROM security_incident_assignments",
+        "INSERT INTO security_incident_assignments SELECT * FROM security_incident_assignments",
     ] {
-        assert!(raw.execute_batch(mutation).is_err());
+        assert!(raw.batch_execute(mutation).is_err());
     }
     drop((db, raw));
-    let db = SqliteSiteStore::open(&path).unwrap();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     let history = db.incident_assignments("lab", 1, None, 10).unwrap();
     assert_eq!(history.items.len(), 1);
     assert_eq!(history.items[0].revision, 1);
-    drop(db);
-    std::fs::remove_file(path).unwrap();
 }
 
 fn schedule(start: u64, members: &[&str]) -> DutyScheduleChange {
@@ -310,8 +309,11 @@ fn schedule(start: u64, members: &[&str]) -> DutyScheduleChange {
 
 #[test]
 fn rotation_after_restart_observes_half_open_shifts_and_rejects_late_ticks() {
-    let path = temporary_path("restart");
-    let mut db = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     db.record_archive_result("lab", 1, false).unwrap();
     db.record_archive_result("other", 1, false).unwrap();
@@ -328,7 +330,7 @@ fn rotation_after_restart_observes_half_open_shifts_and_rejects_late_ticks() {
     assert_eq!(db.rotate_duty("lab", 60_099).unwrap(), 0);
     drop(db);
 
-    let mut db = SqliteSiteStore::open(&path).unwrap();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     assert_eq!(db.rotate_duty("lab", 60_100).unwrap(), 1);
     for at in [60_100, 60_099, 100] {
         assert_eq!(db.rotate_duty("lab", at).unwrap(), 0);
@@ -361,13 +363,15 @@ fn rotation_after_restart_observes_half_open_shifts_and_rejects_late_ticks() {
     let history = db.duty_handovers("lab", None, 10).unwrap();
     assert_eq!(history.items.len(), 3);
     assert_eq!(history.items[0].shift_start_ms, Some(240_100));
-    drop(db);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn automatic_handoffs_preserve_manual_assignments_releases_and_closed_incidents() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     for at in 1..=7 {
         db.record_archive_result("lab", at, at % 2 == 0).unwrap();
@@ -401,7 +405,11 @@ fn automatic_handoffs_preserve_manual_assignments_releases_and_closed_incidents(
 
 #[test]
 fn expired_and_demoted_operators_are_skipped_and_work_resumes_when_coverage_returns() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     db.record_archive_result("lab", 1, false).unwrap();
     let plan = schedule(2, &["temp", "duty"]);
@@ -450,7 +458,11 @@ fn expired_and_demoted_operators_are_skipped_and_work_resumes_when_coverage_retu
 
 #[test]
 fn deadline_notifications_reach_the_owner_before_handoff_exactly_once() {
-    let mut db = SqliteSiteStore::open_in_memory().unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     db.record_archive_result("lab", 1, false).unwrap();
     db.set_duty_schedule("lab", &schedule(1, &["duty", "root"]), "root", 1, 1)
@@ -507,16 +519,18 @@ fn deadline_notifications_reach_the_owner_before_handoff_exactly_once() {
 
 #[test]
 fn suppressed_handover_or_notification_aborts_the_entire_operation() {
-    let path = temporary_path("rollback");
-    let mut db = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     db.record_archive_result("lab", 1, false).unwrap();
     let plan = schedule(1, &["duty", "root"]);
-    let raw = Connection::open(&path).unwrap();
+    let mut raw = faults::client(&fixture);
     for table in ["security_handovers", "security_personal_notifications"] {
-        raw.execute_batch(&format!(
-            "CREATE TRIGGER block_write BEFORE INSERT ON {table}
-             BEGIN SELECT RAISE(IGNORE); END;"
+        raw.batch_execute(&format!(
+            "CREATE TRIGGER block_write BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION skip_write();"
         ))
         .unwrap();
         assert!(db.set_duty_schedule("lab", &plan, "root", 1, 1).is_err());
@@ -528,13 +542,13 @@ fn suppressed_handover_or_notification_aborts_the_entire_operation() {
                 .is_empty()
         );
         assert!(db.duty_handovers("lab", None, 10).unwrap().items.is_empty());
-        raw.execute_batch("DROP TRIGGER block_write").unwrap();
+        raw.batch_execute(&format!("DROP TRIGGER block_write ON {table}"))
+            .unwrap();
     }
     db.set_duty_schedule("lab", &plan, "root", 1, 1).unwrap();
     for kind in ["ack_overdue", "handed_off", "assigned"] {
-        raw.execute_batch(&format!(
-            "CREATE TRIGGER block_message BEFORE INSERT ON security_personal_notifications
-             WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(IGNORE); END;"
+        raw.batch_execute(&format!(
+            "CREATE TRIGGER block_message BEFORE INSERT ON security_personal_notifications FOR EACH ROW WHEN (NEW.kind='{kind}') EXECUTE FUNCTION skip_write();"
         ))
         .unwrap();
         assert!(db.rotate_duty("lab", 300_001).is_err());
@@ -549,17 +563,19 @@ fn suppressed_handover_or_notification_aborts_the_entire_operation() {
                 .len(),
             1
         );
-        raw.execute_batch("DROP TRIGGER block_message").unwrap();
+        raw.batch_execute("DROP TRIGGER block_message ON security_personal_notifications")
+            .unwrap();
     }
     assert_eq!(db.rotate_duty("lab", 300_001).unwrap(), 1);
-    drop((db, raw));
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn competing_rotation_workers_claim_each_incident_only_once_in_bounded_batches() {
-    let path = temporary_path("workers");
-    let mut db = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut db = PostgresSiteStore::from_client(fixture.client());
     operators(&mut db);
     db.set_duty_schedule("lab", &schedule(1000, &["duty"]), "root", 1, 1)
         .unwrap();
@@ -568,7 +584,7 @@ fn competing_rotation_workers_claim_each_incident_only_once_in_bounded_batches()
     }
     let barrier = Arc::new(Barrier::new(2));
     let tasks = [(), ()].map(|()| {
-        let mut worker = SqliteSiteStore::open_for_recovery(&path).unwrap();
+        let mut worker = PostgresSiteStore::from_client(fixture.client());
         let barrier = Arc::clone(&barrier);
         thread::spawn(move || {
             barrier.wait();
@@ -596,6 +612,4 @@ fn competing_rotation_workers_claim_each_incident_only_once_in_bounded_batches()
     assert_eq!(last.items.len(), 1);
     assert_eq!(last.items[0].incident_id, 1);
     assert_eq!(last.next_before_id, None);
-    drop(db);
-    std::fs::remove_file(path).unwrap();
 }

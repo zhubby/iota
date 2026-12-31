@@ -1,17 +1,18 @@
 """Optional browser regression against a disposable site. Run after cargo build --workspace."""
 import json
+import os
 import secrets
 import signal
 import socket
-import sqlite3
 import subprocess
 import tempfile
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import psycopg
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -21,13 +22,26 @@ ALERTS = "**/linux-agent/alerts?*"
 
 
 @contextmanager
+def test_database():
+    url = os.environ["IOTA_TIMESCALE_TEST_URL"]
+    schema = "iota_test_web_" + secrets.token_hex(12)
+    with psycopg.connect(url, autocommit=True) as owner:
+        owner.execute(f"CREATE SCHEMA {schema}")
+        try:
+            separator = "&" if "?" in url else "?"
+            yield f"{url}{separator}options=-csearch_path%3D{schema},public"
+        finally:
+            owner.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@contextmanager
 def site(draft_read, agent_socket=None, *, handle=False, audit=True, database=None,
          actor="site-service", users=None, manage_accounts=False, session_ttl=None, security=None, control=None):
-    with tempfile.TemporaryDirectory() as tmp:
+    database_scope = nullcontext(database) if database else test_database()
+    with tempfile.TemporaryDirectory() as tmp, database_scope as db:
         with closing(socket.socket()) as sock:
             sock.bind(("127.0.0.1", 0))
             host, port = sock.getsockname()
-        db = database or Path(tmp) / "test.sqlite"
         token = secrets.token_hex(32)
         env = {
             "IOTA_SITE_TOKEN": token,
@@ -36,7 +50,7 @@ def site(draft_read, agent_socket=None, *, handle=False, audit=True, database=No
             "IOTA_CONFIG_HTTP__DRAFT_READ": str(draft_read).lower(),
             "IOTA_CONFIG_HTTP__ALERT_HANDLE": str(handle).lower(),
             "IOTA_CONFIG_HTTP__AUDIT_READ": str(audit).lower(),
-            "IOTA_CONFIG_SITE__DATABASE_PATH": str(db),
+            "IOTA_TIMESCALE_URL": db,
         }
         if agent_socket:
             env["IOTA_CONFIG_LINUX_AGENT__ENABLED"] = "true"
@@ -74,7 +88,7 @@ def site(draft_read, agent_socket=None, *, handle=False, audit=True, database=No
             if control is not None:
                 assert config.parent == Path(tmp)
                 control.update(process=process, config=config)
-            with closing(sqlite3.connect(db)) as conn:
+            with psycopg.connect(db, autocommit=True) as conn:
                 yield f"http://{host}:{port}/", token, conn
                 assert conn.execute("SELECT count(*) FROM site_outbox").fetchone() == (0,)
         finally:
@@ -88,11 +102,28 @@ def site(draft_read, agent_socket=None, *, handle=False, audit=True, database=No
 
 
 def seed(conn, rows):
-    with conn:
-        conn.executemany(
-            "INSERT INTO site_health_alerts(site_id,agent_id,code,occurred_at_ms) VALUES('lab',?,?,?)",
+    with conn.transaction():
+        conn.cursor().executemany(
+            "INSERT INTO site_health_alerts(site_id,agent_id,code,occurred_at_ms,received_at) VALUES('lab',%s,%s,%s,now())",
             rows,
         )
+
+
+def seed_windows(conn, windows, threshold=5):
+    for first, last in windows:
+        conn.execute(
+            "INSERT INTO http_auth_history(site_id,first_at_ms,last_at_ms,failures,window_secs,"
+            "alert_threshold,sources_json,other_failures) VALUES ('lab',%s,%s,%s,60,%s,'[]',%s)",
+            (first, last, threshold, threshold, threshold))
+        conn.execute(
+            """INSERT INTO security_incidents(site_id,kind,reference,first_at_ms,opened_at_ms,
+                   last_at_ms,occurrences,severity,ack_due_at_ms,next_escalation_at_ms,resolution_secs)
+               SELECT 'lab','auth_failure',%s,%s,%s,%s,%s,'high',due,due,resolution
+               FROM (SELECT %s::bigint + COALESCE(high_ack_secs,300)*1000 AS due,
+                            COALESCE(resolution_secs,3600) AS resolution
+                     FROM (VALUES (1)) s(x)
+                     LEFT JOIN security_escalation_policy ON site_id='lab') policy""",
+            (first, first, last, last, threshold, last))
 
 
 def login(page, token, name="lab"):
@@ -455,8 +486,7 @@ def check_handling(browser):
 
 def check_audit_restart(browser):
     """A new site process and a read-only actor must see the original author's entry."""
-    with tempfile.TemporaryDirectory() as tmp:
-        database = Path(tmp) / "restart.sqlite"
+    with test_database() as database:
         with site(False, handle=True, database=database, actor="on-call") as (url, token, conn):
             seed(conn, [("host-01", "disk_low", MINUTE)])
             page = browser.new_page()
@@ -535,7 +565,8 @@ def check_users(browser):
         page.fill("#handling-note", "交班待查")
         page.click("#ack-alert")
         expect(page.locator("#handling-status")).to_have_text("已确认 · 修订 1")
-        expect(page.locator("#handling-message")).to_contain_text("操作 #1")
+        [(operation_id,)] = conn.execute("SELECT id FROM operation_audit").fetchall()
+        expect(page.locator("#handling-message")).to_contain_text(f"操作 #{operation_id}")
         page.click("#close-handling")
 
         login(other, users["next-shift"][1])
@@ -643,17 +674,16 @@ def check_workflow_users(browser):
         "release": (["publisher"], secrets.token_hex(32), True),
         "inspection": (["auditor"], secrets.token_hex(32), True),
     }
-    with tempfile.TemporaryDirectory() as tmp:
-        database = Path(tmp) / "workflow.sqlite"
+    with test_database() as database:
         # On restart the site restores a single synthetic read-only capability.
         with site(False, database=database, users=users) as (_, _, conn):
             manifest = {"revision": 1, "points": {"temperature": {
                 "type": "number", "unit": "°C", "access": "r", "min": -40, "max": 125,
             }}}
-            with conn:
+            with conn.transaction():
                 conn.execute(
-                    """INSERT INTO site_events(site_id,event_id,received_at_ms,kind,topic,payload)
-                       VALUES('lab',1,1,'manifest','iota/v1/lab/sensor-01/manifest',?)""",
+                    """INSERT INTO site_events(site_id,event_id,received_at_ms,received_at,kind,topic,payload)
+                       VALUES('lab',1,1,to_timestamp(0.001),'manifest','iota/v1/lab/sensor-01/manifest',%s)""",
                     (json.dumps(manifest).encode(),),
                 )
         with site(False, database=database, users=users) as (url, _, conn):
@@ -772,8 +802,7 @@ def check_user_rotation(browser):
         "leaver": (["admin"], keys[1], True),
         "auditor": (["auditor"], keys[2], True),
     }
-    with tempfile.TemporaryDirectory() as tmp:
-        database = Path(tmp) / "rotation.sqlite"
+    with test_database() as database:
         with site(False, database=database, users=users) as (url, _, conn):
             seed(conn, [("host-01", "disk_low", MINUTE)])
             page = browser.new_page()
@@ -947,20 +976,19 @@ def check_security_incidents(browser):
              "audit": (["auditor"], secrets.token_hex(32), True),
              "observer": (["viewer"], secrets.token_hex(32), True)}
     with site(False, users=users, manage_accounts=True) as (url, _, conn):
-        # Historical windows exercise the same SQLite triggers as the live authentication path.
+        # The adapter commits the threshold crossing and incident in one transaction.
         past = int(time.time() * 1000) - 3600000
-        with conn:
-            conn.executemany(
-                "INSERT INTO http_auth_history(site_id,first_at_ms,last_at_ms,failures,window_secs,"
-                "alert_threshold,sources_json,other_failures) VALUES ('lab',?,?,5,60,5,'[]',5)",
-                [(past + i * 60000, past + i * 60000 + 1000) for i in range(7)])
+        with conn.transaction():
+            seed_windows(conn, [(past + i * 60000, past + i * 60000 + 1000) for i in range(7)])
             conn.execute(
                 "INSERT INTO http_auth_notifications(site_id,first_at_ms,destination,triggered_at_ms,"
-                "due_at_ms,attempts) VALUES('lab',?,?,?,?,2)", (past, "b"*64, past + 1000, past + 2000))
+                "due_at_ms,attempts,auth_start) VALUES('lab',%s,%s,%s,%s,2,%s)",
+                (past, "b"*64, past + 1000, past + 2000, past))
             conn.execute(
                 "INSERT INTO security_incidents(site_id,kind,reference,first_at_ms,last_at_ms,occurrences,"
-                "recovered_at_ms) VALUES('lab','archive_failure',NULL,?,?,2,?)",
-                (past, past + 1200, past + 2400))
+                "recovered_at_ms,opened_at_ms,severity,ack_due_at_ms,next_escalation_at_ms) "
+                "VALUES('lab','archive_failure',NULL,%s,%s,2,%s,%s,'high',%s,%s)",
+                (past, past + 1200, past + 2400, past, past + 300000, past + 300000))
         # Wait for the actual background sweep, without moving the host clock.
         deadline = time.monotonic() + 10
         while conn.execute("SELECT count(*) FROM security_incidents WHERE escalated_at_ms IS NOT NULL").fetchone() != (8,):
@@ -1100,11 +1128,8 @@ def check_incident_assignment(browser):
     with site(False, users=users, manage_accounts=True) as (url, _, conn):
         hour = 3600000
         now = int(time.time() * 1000)
-        with conn:
-            conn.executemany(
-                "INSERT INTO http_auth_history(site_id,first_at_ms,last_at_ms,failures,window_secs,"
-                "alert_threshold,sources_json,other_failures) VALUES ('lab',?,?,5,60,5,'[]',5)",
-                [(now - age, now - age + 1000) for age in (48 * hour, 60000)])
+        with conn.transaction():
+            seed_windows(conn, [(now - age, now - age + 1000) for age in (48 * hour, 60000)])
         page, stale = [browser.new_page(locale="zh-CN") for _ in range(2)]
         errors, changes, lookups = [], [], []
         for tab, actor in [(page, "on-call"), (stale, "manager")]:
@@ -1257,11 +1282,8 @@ def check_duty_schedule(browser):
 
         # Generate seven local threshold crossings for the real background worker.
         now = int(time.time() * 1000)
-        with conn:
-            conn.executemany(
-                "INSERT INTO http_auth_history(site_id,first_at_ms,last_at_ms,failures,window_secs,"
-                "alert_threshold,sources_json,other_failures) VALUES ('lab',?,?,5,60,5,'[]',5)",
-                [(now - i, now - i) for i in range(7)])
+        with conn.transaction():
+            seed_windows(conn, [(now - i, now - i) for i in range(7)])
         deadline = time.monotonic() + 10
         while conn.execute("SELECT count(*) FROM security_incident_assignments").fetchone() != (7,):
             assert time.monotonic() < deadline
@@ -1361,7 +1383,7 @@ max_attempts = 1
             config.write_text(contents)
             control["process"].send_signal(signal.SIGHUP)
             deadline = time.monotonic() + 5
-            while not conn.execute("SELECT 1 FROM security_policy_audit WHERE revision=?", (revision,)).fetchone():
+            while not conn.execute("SELECT 1 FROM security_policy_audit WHERE revision=%s", (revision,)).fetchone():
                 assert time.monotonic() < deadline
                 time.sleep(0.025)
 
@@ -1512,14 +1534,10 @@ notify = true
             expect(page.locator("#incidents-list")).to_contain_text("策略审计 #3")
             expect(page.locator("#session-list")).to_contain_text("当前会话")
             assert conn.execute("SELECT count(*) FROM http_sessions").fetchone() == (1,)
-            # Insert an isolated threshold crossing through the same incident
-            # trigger used during normal authentication, with no initial webhook.
+            # Seed a threshold crossing with no initial webhook.
             now = int(time.time() * 1000)
-            with conn:
-                conn.execute(
-                    "INSERT INTO http_auth_history(site_id,first_at_ms,last_at_ms,failures,window_secs,"
-                    "alert_threshold,sources_json,other_failures) VALUES ('lab',?,?,2,60,2,'[]',2)",
-                    (now - 100, now))
+            with conn.transaction():
+                seed_windows(conn, [(now - 100, now)], 2)
             deadline = time.monotonic() + 10
             while not conn.execute(
                     "SELECT 1 FROM notification_dead_letters WHERE escalation_stage='ack'").fetchone():
@@ -1550,10 +1568,9 @@ def check_local_recovery(browser):
     """Rotate a running site's sole admin, verify audit in the UI, then let the session expire."""
     old = secrets.token_hex(32)
     users = {"manager": (["admin"], old, True)}
-    with tempfile.TemporaryDirectory() as tmp:
-        db = Path(tmp) / "site.sqlite"
+    with tempfile.TemporaryDirectory() as tmp, test_database() as db:
         config = Path(tmp) / "recovery.toml"
-        config.write_text("[site]\nid='lab'\ndatabase_path='site.sqlite'\n[http]\nmanage_accounts=true\n")
+        config.write_text("[site]\nid='lab'\ndatabase_url_env='IOTA_TIMESCALE_URL'\n[http]\nmanage_accounts=true\n")
         with site(False, users=users, manage_accounts=True, database=db) as (url, _, _):
             page = browser.new_page(locale="zh-CN")
             page.goto(url)
@@ -1562,7 +1579,7 @@ def check_local_recovery(browser):
             expect(page.locator("#session-list")).to_contain_text("当前会话")
             subprocess.run([ROOT / "target/debug/iota", "recover-admin", "--config", config,
                             "--actor-id", "manager", "--output", "admin.token"],
-                           cwd=tmp, check=True, timeout=10, capture_output=True)
+                           cwd=tmp, env={"IOTA_TIMESCALE_URL": db}, check=True, timeout=10, capture_output=True)
             expect(page.locator("#login")).to_be_visible(timeout=7000)
             login(page, old)
             expect(page.locator("#connection-message")).to_contain_text("令牌无效")
@@ -1589,8 +1606,7 @@ def check_local_recovery(browser):
 def check_managed_accounts(browser):
     """Drive account changes and watch grants update in a second session without reconnecting."""
     users = {"manager": (["admin"], secrets.token_hex(32), True)}
-    with tempfile.TemporaryDirectory() as tmp:
-        database = Path(tmp) / "managed.sqlite"
+    with test_database() as database:
         with site(False, database=database, users=users, manage_accounts=True) as (url, _, conn):
             seed(conn, [("host-01", "disk_low", MINUTE)])
             admin, worker = browser.new_page(locale="zh-CN"), browser.new_page(locale="zh-CN")
@@ -1760,17 +1776,19 @@ def check_issuance_failures(browser):
             delete document.hidden;
             document.dispatchEvent(new Event("visibilitychange"));
         }""")
-        with conn:
-            conn.execute("""CREATE TRIGGER fail_result BEFORE INSERT ON operation_results
-                            BEGIN SELECT RAISE(ABORT, 'test'); END""")
+        with conn.transaction():
+            conn.execute("""CREATE OR REPLACE FUNCTION reject_audit_write() RETURNS trigger
+                            LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test'; END $$;
+                            CREATE TRIGGER fail_result BEFORE INSERT ON operation_results
+                            FOR EACH ROW EXECUTE FUNCTION reject_audit_write()""")
         row.locator('[value="issue"]').click()
         page.click("#save-account")
         expect(page.locator("#accounts-message")).to_contain_text("操作结果未知")
         expect(page.locator("#token-dialog")).to_be_hidden()
         assert not page.locator("#issued-token").input_value()
         assert conn.execute("SELECT max(revision) FROM account_revisions WHERE actor_id='helper'").fetchone() == (2,)
-        with conn:
-            conn.execute("DROP TRIGGER fail_result")
+        with conn.transaction():
+            conn.execute("DROP TRIGGER fail_result ON operation_results")
         row.locator('[value="issue"]').click()
         page.click("#save-account")
         expect(page.locator("#token-dialog")).to_be_visible()
@@ -1786,26 +1804,31 @@ def check_issuance_failures(browser):
 
 
 def check_operation_failures(browser):
-    """Exercise both SQLite failures. Missing outcomes must not be presented as failed actions."""
+    """Exercise both audit write failures. Missing outcomes must not be presented as failed actions."""
     with site(False, handle=True) as (url, token, conn):
         seed(conn, [("host-01", "disk_low", MINUTE)])
         page = browser.new_page(locale="zh-CN")
         page.goto(url)
         login(page, token)
         page.click(".handling-link")
-        with conn:
-            conn.execute("""CREATE TRIGGER fail_attempt BEFORE INSERT ON operation_audit
-                            BEGIN SELECT RAISE(ABORT, 'test'); END""")
+        with conn.transaction():
+            conn.execute("""CREATE OR REPLACE FUNCTION reject_audit_write() RETURNS trigger
+                            LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test'; END $$;
+                            CREATE TRIGGER fail_attempt BEFORE INSERT ON operation_audit
+                            FOR EACH ROW EXECUTE FUNCTION reject_audit_write()""")
         page.click("#ack-alert")
         expect(page.locator("#handling-message")).to_contain_text("操作未执行")
         assert conn.execute("SELECT count(*) FROM site_health_alert_audit").fetchone() == (0,)
-        with conn:
-            conn.execute("DROP TRIGGER fail_attempt")
-            conn.execute("""CREATE TRIGGER fail_result BEFORE INSERT ON operation_results
-                            BEGIN SELECT RAISE(ABORT, 'test'); END""")
+        with conn.transaction():
+            conn.execute("DROP TRIGGER fail_attempt ON operation_audit")
+            conn.execute("""CREATE OR REPLACE FUNCTION reject_audit_write() RETURNS trigger
+                            LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test'; END $$;
+                            CREATE TRIGGER fail_result BEFORE INSERT ON operation_results
+                            FOR EACH ROW EXECUTE FUNCTION reject_audit_write()""")
         page.click("#ack-alert")
         expect(page.locator("#handling-message")).to_contain_text("操作结果未知")
-        expect(page.locator("#handling-message")).to_contain_text("操作 #1")
+        [(operation_id,)] = conn.execute("SELECT id FROM operation_audit").fetchall()
+        expect(page.locator("#handling-message")).to_contain_text(f"操作 #{operation_id}")
         expect(page.locator("#audit-list li")).to_have_count(1)
         expect(page.locator("#note-alert")).to_be_disabled()
         page.click("#close-handling")
@@ -1842,7 +1865,7 @@ def check_ipc(browser):
                 page.fill("#alert-code", code)
                 page.click("#alert-filters [type=submit]")
                 expect(page.locator("#alert-rows")).to_contain_text(code)
-                assert conn.execute("SELECT count(*) FROM site_health_alerts WHERE code=?", (code,)).fetchone() == (1,)
+                assert conn.execute("SELECT count(*) FROM site_health_alerts WHERE code=%s", (code,)).fetchone() == (1,)
             finally:
                 agent.terminate()
                 try:

@@ -22,6 +22,8 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
+iota-storage.workspace = true
+postgres.workspace = true
 iota-broker.workspace = true
 iota-http.workspace = true
 iota-site-runtime.workspace = true

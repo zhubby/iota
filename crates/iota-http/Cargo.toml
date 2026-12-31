@@ -29,4 +29,5 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+postgres.workspace = true
 tower.workspace = true

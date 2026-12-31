@@ -1,13 +1,12 @@
-//! Rate limits, source attribution and upgrade safety on disposable databases.
-use super::{schema_objects, temporary_path};
+//! Rate limits, source attribution and incident handling on disposable databases.
+use crate::{common, faults};
 use iota_storage::{
     AlertAction::{self, Acknowledge, Note, Resolve},
     AlertChange,
     AlertStatus::{Acknowledged, Open, Resolved},
-    AuthPolicy, SCHEMA_VERSION, SqliteSiteStore, StorageError,
+    AuthPolicy, PostgresSiteStore, StorageError,
 };
-use rusqlite::Connection;
-use std::{fs, net::IpAddr};
+use std::net::IpAddr;
 
 fn peer(n: u8) -> Option<IpAddr> {
     Some([192, 0, 2, n].into())
@@ -20,8 +19,11 @@ fn independent_peer_windows_expire_at_the_deadline_without_sliding_or_crossing_s
         alert_threshold: 2,
         source_limit: 2,
     };
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     store
         .record_peer_failure("lab", peer(1), 100, policy)
         .unwrap();
@@ -39,7 +41,7 @@ fn independent_peer_windows_expire_at_the_deadline_without_sliding_or_crossing_s
         .record_peer_failure("lab", peer(1), 1101, policy)
         .unwrap();
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     assert_eq!(
         store
             .auth_retry_after("lab", peer(1), 1101, policy)
@@ -116,15 +118,16 @@ fn independent_peer_windows_expire_at_the_deadline_without_sliding_or_crossing_s
     assert_eq!(alerts.len(), 2);
     assert_eq!((alerts[0].window_secs, alerts[0].alert_threshold), (7, 1));
     assert_eq!((alerts[1].window_secs, alerts[1].alert_threshold), (3, 2));
-    drop(store);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn excessive_sources_remain_bounded_without_displacing_active_limits() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    let db = Connection::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
+    let mut db = fixture.client();
     let policy = AuthPolicy {
         source_limit: 2,
         ..Default::default()
@@ -141,7 +144,7 @@ fn excessive_sources_remain_bounded_without_displacing_active_limits() {
     assert_eq!(windows[0].sources.len(), 16);
     assert_eq!(windows[0].sources[0].failures, 2);
     assert_eq!(windows[0].other_failures, 1);
-    db.execute_batch(
+    db.batch_execute(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4079)
         INSERT INTO http_auth_limits(site_id,source,expires_at_ms,failures)
         SELECT 'lab','2001:db8::'||i,500,1 FROM n;",
@@ -154,8 +157,9 @@ fn excessive_sources_remain_bounded_without_displacing_active_limits() {
         .record_peer_failure("lab", peer(19), 103, policy)
         .unwrap();
     let count: i64 = db
-        .query_row("SELECT COUNT(*) FROM http_auth_limits", [], |r| r.get(0))
-        .unwrap();
+        .query_one("SELECT COUNT(*) FROM http_auth_limits", &[])
+        .unwrap()
+        .get::<_, i64>(0);
     assert_eq!(count, 4097);
     assert_eq!(
         store.auth_retry_after("lab", peer(1), 104, policy).unwrap(),
@@ -177,15 +181,16 @@ fn excessive_sources_remain_bounded_without_displacing_active_limits() {
             .unwrap(),
         None
     );
-    drop((store, db));
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn rejected_history_update_rolls_back_the_corresponding_counter() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    let db = Connection::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
+    let mut db = faults::client(&fixture);
     let policy = AuthPolicy {
         alert_threshold: 1,
         source_limit: 2,
@@ -194,9 +199,8 @@ fn rejected_history_update_rolls_back_the_corresponding_counter() {
     store
         .record_peer_failure("lab", peer(1), 1, policy)
         .unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER reject_history BEFORE UPDATE ON http_auth_history
-        BEGIN SELECT RAISE(IGNORE); END;",
+    db.batch_execute(
+        "CREATE TRIGGER reject_history BEFORE UPDATE ON http_auth_history FOR EACH ROW EXECUTE FUNCTION skip_write();",
     )
     .unwrap();
     assert!(
@@ -209,110 +213,16 @@ fn rejected_history_update_rolls_back_the_corresponding_counter() {
         None
     );
     assert_eq!(store.auth_alerts("lab").unwrap()[0].failures, 1);
-    drop((store, db));
-    fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn v11_upgrade_is_atomic_preserves_legacy_windows_and_invents_no_sources() {
-    let path = temporary_path();
-    drop(SqliteSiteStore::open(&path).unwrap());
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch("DROP TABLE http_auth_notifications;
-        DROP TABLE http_auth_history;
-        DROP TABLE http_auth_limits;
-        CREATE TABLE http_auth_windows(site_id TEXT NOT NULL,first_at_ms INTEGER NOT NULL,
-            last_at_ms INTEGER NOT NULL,failures INTEGER NOT NULL,PRIMARY KEY(site_id,first_at_ms)) WITHOUT ROWID;
-        INSERT INTO http_auth_windows VALUES('lab',100,110,6),('other',200,210,3);
-        UPDATE iota_schema SET version=11;
-        CREATE TRIGGER block_upgrade BEFORE UPDATE ON iota_schema BEGIN SELECT RAISE(IGNORE); END;").unwrap();
-    let before = schema_objects(&db);
-    assert!(SqliteSiteStore::open(&path).is_err());
-    assert_eq!(schema_objects(&db), before);
-    let version = || {
-        db.query_row("SELECT version FROM iota_schema", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap()
-    };
-    assert_eq!(version(), 11);
-    db.execute_batch("DROP TRIGGER block_upgrade;").unwrap();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    assert_eq!(version(), SCHEMA_VERSION);
-    let alerts = store.auth_alerts("lab").unwrap();
-    assert_eq!(alerts.len(), 1);
-    assert_eq!(alerts[0].other_failures, 6);
-    assert!(alerts[0].sources.is_empty());
-    assert!(store.auth_alerts("other").unwrap().is_empty());
-    store
-        .record_peer_failure("lab", peer(1), 120, AuthPolicy::default())
-        .unwrap();
-    drop(store);
-    let reopened = SqliteSiteStore::open(&path).unwrap();
-    let alerts = reopened.auth_alerts("lab").unwrap();
-    assert_eq!(alerts[0].failures, 7);
-    assert_eq!(alerts[0].sources[0].failures, 1);
-    assert_eq!(alerts[0].other_failures, 6);
-    drop((reopened, db));
-    fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn v12_upgrade_creates_empty_notification_outbox_without_replaying_old_alerts() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    for now in 1..=5 {
-        store.record_auth_failure("lab", now).unwrap();
-    }
-    drop(store);
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "DROP TABLE http_auth_notifications;
-        UPDATE iota_schema SET version=12;
-        CREATE TRIGGER block_upgrade BEFORE UPDATE ON iota_schema BEGIN SELECT RAISE(IGNORE); END;",
-    )
-    .unwrap();
-    let before = schema_objects(&db);
-    assert!(SqliteSiteStore::open(&path).is_err());
-    assert_eq!(schema_objects(&db), before);
-    assert_eq!(
-        db.query_row("SELECT version FROM iota_schema", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        12
-    );
-    db.execute_batch("DROP TRIGGER block_upgrade").unwrap();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    let destination = "c".repeat(64);
-    store
-        .record_peer_failure_with_notification(
-            "lab",
-            peer(1),
-            6,
-            AuthPolicy::default(),
-            Some(&destination),
-        )
-        .unwrap();
-    assert_eq!(store.auth_alerts("lab").unwrap()[0].failures, 6);
-    assert!(
-        store
-            .claim_auth_notification("lab", &destination, 6)
-            .unwrap()
-            .is_none()
-    );
-    drop(store);
-    db.execute_batch("DROP TABLE http_auth_notifications")
-        .unwrap();
-    assert!(SqliteSiteStore::open(&path).is_err());
-    drop(db);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn notification_failure_rolls_back_limit_and_alert_then_a_lease_survives_restart() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    let db = Connection::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
+    let mut db = faults::client(&fixture);
     let policy = AuthPolicy {
         alert_threshold: 2,
         source_limit: 2,
@@ -325,13 +235,17 @@ fn notification_failure_rolls_back_limit_and_alert_then_a_lease_survives_restart
         .unwrap();
     assert!(
         store
-            .claim_auth_notification("lab", &destination, 8)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &destination,
+                8,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
-    db.execute_batch(
-        "CREATE TRIGGER reject_notice BEFORE INSERT ON http_auth_notifications
-        BEGIN SELECT RAISE(IGNORE); END;",
+    db.batch_execute(
+        "CREATE TRIGGER reject_notice BEFORE INSERT ON http_auth_notifications FOR EACH ROW EXECUTE FUNCTION skip_write();",
     )
     .unwrap();
     assert!(
@@ -346,7 +260,8 @@ fn notification_failure_rolls_back_limit_and_alert_then_a_lease_survives_restart
             .unwrap()
             .is_none()
     );
-    db.execute_batch("DROP TRIGGER reject_notice").unwrap();
+    db.batch_execute("DROP TRIGGER reject_notice ON http_auth_notifications")
+        .unwrap();
     store
         .record_peer_failure_with_notification("lab", peer(1), 10, policy, Some(&destination))
         .unwrap();
@@ -355,18 +270,33 @@ fn notification_failure_rolls_back_limit_and_alert_then_a_lease_survives_restart
         .unwrap();
     assert!(
         store
-            .claim_auth_notification("lab", &other, 11)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &other,
+                11,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     assert!(
         store
-            .claim_auth_notification("other", &destination, 11)
+            .claim_auth_notification_with_limit(
+                "other",
+                &destination,
+                11,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     let stale = store
-        .claim_auth_notification("lab", &destination, 11)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &destination,
+            11,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -378,15 +308,25 @@ fn notification_failure_rolls_back_limit_and_alert_then_a_lease_survives_restart
         (8, 10, 2)
     );
     drop(store);
-    let store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     assert!(
         store
-            .claim_auth_notification("lab", &destination, 60_010)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &destination,
+                60_010,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     let retry = store
-        .claim_auth_notification("lab", &destination, 60_011)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &destination,
+            60_011,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     assert!(store.finish_auth_notification(stale, true).is_err());
@@ -412,12 +352,22 @@ fn notification_failure_rolls_back_limit_and_alert_then_a_lease_survives_restart
     assert_eq!(failed.recovered_at_ms, None);
     assert!(
         store
-            .claim_auth_notification("lab", &destination, 70_010)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &destination,
+                70_010,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     let last = store
-        .claim_auth_notification("lab", &destination, 70_011)
+        .claim_auth_notification_with_limit(
+            "lab",
+            &destination,
+            70_011,
+            iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+        )
         .unwrap()
         .unwrap();
     store.finish_auth_notification(last, true).unwrap();
@@ -432,13 +382,16 @@ fn notification_failure_rolls_back_limit_and_alert_then_a_lease_survives_restart
     );
     assert!(
         store
-            .claim_auth_notification("lab", &destination, 170_000)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &destination,
+                170_000,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
     assert_eq!(store.auth_alerts("lab").unwrap()[0].failures, 3);
-    drop((store, db));
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -448,8 +401,11 @@ fn only_one_worker_can_claim_each_notification_and_backoff_is_capped() {
         thread,
     };
 
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let policy = AuthPolicy {
         alert_threshold: 1,
         ..Default::default()
@@ -462,11 +418,17 @@ fn only_one_worker_can_claim_each_notification_and_backoff_is_capped() {
     let workers = (0..2)
         .map(|_| {
             let start = barrier.clone();
-            let db = SqliteSiteStore::open_for_recovery(&path).unwrap();
+            let mut db = PostgresSiteStore::from_client(fixture.client());
             let dest = destination.clone();
             thread::spawn(move || {
                 start.wait();
-                db.claim_auth_notification("lab", &dest, 1).unwrap()
+                db.claim_auth_notification_with_limit(
+                    "lab",
+                    &dest,
+                    1,
+                    iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+                )
+                .unwrap()
             })
         })
         .collect::<Vec<_>>();
@@ -501,8 +463,6 @@ fn only_one_worker_can_claim_each_notification_and_backoff_is_capped() {
         (incidents[0].occurrences, incidents[0].recovered_at_ms),
         (12, Some(now))
     );
-    drop(store);
-    fs::remove_file(path).unwrap();
 }
 
 fn change(
@@ -520,92 +480,12 @@ fn change(
 }
 
 #[test]
-fn v13_upgrade_backfills_threshold_incidents_and_preserves_pending_lease_deadlines_atomically() {
-    let path = temporary_path();
-    drop(SqliteSiteStore::open(&path).unwrap());
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "DROP TRIGGER security_auth_insert;
-         DROP TRIGGER security_auth_update;
-         DROP TABLE security_incident_audit;
-         DROP TABLE security_incidents;
-         DROP TABLE security_archive_status;
-         DROP TABLE security_policy_audit;
-         DROP TABLE http_auth_notifications;
-         CREATE TABLE http_auth_notifications (
-             site_id TEXT NOT NULL, first_at_ms INTEGER NOT NULL, destination TEXT NOT NULL,
-             triggered_at_ms INTEGER NOT NULL, due_at_ms INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-             PRIMARY KEY(site_id,first_at_ms),
-             FOREIGN KEY(site_id,first_at_ms) REFERENCES http_auth_history(site_id,first_at_ms)
-         ) WITHOUT ROWID;
-         CREATE INDEX http_auth_notifications_due ON http_auth_notifications(site_id,destination,due_at_ms,first_at_ms);
-         INSERT INTO http_auth_history VALUES ('lab',1,2,2,60,3,'[]',2),('lab',70001,70005,5,60,3,'[]',5);
-         INSERT INTO http_auth_notifications VALUES ('lab',70001,lower(hex(zeroblob(32))),70003,80000,2);
-         UPDATE iota_schema SET version=13;
-         CREATE TRIGGER block_upgrade BEFORE UPDATE ON iota_schema BEGIN SELECT RAISE(IGNORE); END;",
-    ).unwrap();
-    let before = schema_objects(&db);
-    assert!(SqliteSiteStore::open(&path).is_err());
-    assert_eq!(schema_objects(&db), before);
-    assert_eq!(
-        db.query_row("SELECT version FROM iota_schema", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        13
-    );
-    db.execute_batch("DROP TRIGGER block_upgrade").unwrap();
-    let store = SqliteSiteStore::open(&path).unwrap();
-    let incidents = store
-        .security_incidents("lab", None, None, 10)
-        .unwrap()
-        .items;
-    assert_eq!(incidents.len(), 1);
-    assert_eq!(
-        (incidents[0].reference, incidents[0].occurrences),
-        (Some(70001), 5)
-    );
-    let destination = "0".repeat(64);
-    let status = store
-        .security_status("lab", Some(&destination), 79999)
-        .unwrap();
-    assert_eq!(
-        (
-            status.queue.waiting,
-            status.queue.in_flight,
-            status.queue.max_attempts,
-            status.queue.next_due_at_ms
-        ),
-        (1, 0, 2, Some(80000))
-    );
-    assert!(store.policy_audit("lab", None, 1).unwrap().items.is_empty());
-    assert!(
-        store
-            .claim_auth_notification("lab", &destination, 79999)
-            .unwrap()
-            .is_none()
-    );
-    let job = store
-        .claim_auth_notification("lab", &destination, 80000)
-        .unwrap()
-        .unwrap();
-    store.finish_auth_notification(job, true).unwrap();
-    drop(store);
-    let reopened = SqliteSiteStore::open(&path).unwrap();
-    assert_eq!(
-        reopened
-            .security_incidents("lab", None, None, 10)
-            .unwrap()
-            .items,
-        incidents
-    );
-    drop((db, reopened));
-    fs::remove_file(path).unwrap();
-}
-
-#[test]
 fn incident_history_is_site_scoped_immutable_and_replayed_after_restart() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     let policy = AuthPolicy {
         alert_threshold: 1,
         ..Default::default()
@@ -699,7 +579,7 @@ fn incident_history_is_site_scoped_immutable_and_replayed_after_restart() {
         .record_peer_failure("lab", None, 120001, policy)
         .unwrap();
     drop(store);
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     assert_eq!(
         store
             .handle_security_incident("lab", id, &ack, "ops", 99)
@@ -746,16 +626,14 @@ fn incident_history_is_site_scoped_immutable_and_replayed_after_restart() {
                 .is_err()
         );
     }
-    let db = Connection::open(&path).unwrap();
+    let mut db = fixture.client();
     for statement in [
         "DELETE FROM security_incident_audit",
         "UPDATE security_incident_audit SET note='changed'",
-        "INSERT OR REPLACE INTO security_incident_audit SELECT * FROM security_incident_audit",
+        "INSERT INTO security_incident_audit SELECT * FROM security_incident_audit",
     ] {
-        assert!(db.execute(statement, []).is_err());
+        assert!(db.execute(statement, &[]).is_err());
     }
-    drop((store, db));
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -765,8 +643,11 @@ fn two_incident_handlers_cannot_both_acknowledge_revision_zero() {
         thread,
     };
 
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
     for now in 1..=5 {
         store.record_auth_failure("lab", now).unwrap();
     }
@@ -777,7 +658,7 @@ fn two_incident_handlers_cannot_both_acknowledge_revision_zero() {
         .id;
     let barrier = Arc::new(Barrier::new(2));
     let workers = ["alice", "bob"].map(|actor| {
-        let mut writer = SqliteSiteStore::open(&path).unwrap();
+        let mut writer = PostgresSiteStore::from_client(fixture.client());
         let start = barrier.clone();
         thread::spawn(move || {
             start.wait();
@@ -801,23 +682,24 @@ fn two_incident_handlers_cannot_both_acknowledge_revision_zero() {
             .len(),
         1
     );
-    drop(store);
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn suppressed_incident_writes_roll_back_auth_counters_and_notification_settlement() {
-    let path = temporary_path();
-    let mut store = SqliteSiteStore::open(&path).unwrap();
-    let db = Connection::open(&path).unwrap();
+    let Some(fixture) = common::TestDb::new() else {
+        return;
+    };
+    fixture.init();
+    let mut store = PostgresSiteStore::from_client(fixture.client());
+    let mut db = faults::client(&fixture);
     let policy = AuthPolicy {
         alert_threshold: 1,
         source_limit: 1,
         ..Default::default()
     };
     let destination = "a".repeat(64);
-    let block = "CREATE TRIGGER reject_incident BEFORE INSERT ON security_incidents BEGIN SELECT RAISE(IGNORE); END;";
-    db.execute_batch(block).unwrap();
+    let block = "CREATE TRIGGER reject_incident BEFORE INSERT ON security_incidents FOR EACH ROW EXECUTE FUNCTION skip_write();";
+    db.batch_execute(block).unwrap();
     assert!(
         store
             .record_peer_failure_with_notification("lab", peer(1), 1, policy, Some(&destination))
@@ -830,34 +712,56 @@ fn suppressed_incident_writes_roll_back_auth_counters_and_notification_settlemen
     assert!(store.auth_alerts("lab").unwrap().is_empty());
     assert!(
         store
-            .claim_auth_notification("lab", &destination, 2)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &destination,
+                2,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
-    db.execute_batch("DROP TRIGGER reject_incident").unwrap();
+    db.batch_execute("DROP TRIGGER reject_incident ON security_incidents")
+        .unwrap();
     store
         .record_peer_failure_with_notification("lab", peer(1), 2, policy, Some(&destination))
         .unwrap();
-    let claim = |now| {
+    let claim = |store: &mut PostgresSiteStore, now| {
         store
-            .claim_auth_notification("lab", &destination, now)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &destination,
+                now,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS,
+            )
             .unwrap()
             .unwrap()
     };
-    db.execute_batch(block).unwrap();
-    assert!(store.finish_auth_notification(claim(2), false).is_err());
+    db.batch_execute(block).unwrap();
+    let job = claim(&mut store, 2);
+    assert!(store.finish_auth_notification(job, false).is_err());
     assert!(
         store
-            .claim_auth_notification("lab", &destination, 60001)
+            .claim_auth_notification_with_limit(
+                "lab",
+                &destination,
+                60001,
+                iota_storage::DEFAULT_NOTIFICATION_ATTEMPTS
+            )
             .unwrap()
             .is_none()
     );
-    db.execute_batch("DROP TRIGGER reject_incident").unwrap();
-    store.finish_auth_notification(claim(60002), false).unwrap();
-    db.execute_batch("CREATE TRIGGER reject_recovery BEFORE UPDATE ON security_incidents BEGIN SELECT RAISE(IGNORE); END;").unwrap();
-    assert!(store.finish_auth_notification(claim(70002), true).is_err());
-    db.execute_batch("DROP TRIGGER reject_recovery").unwrap();
-    store.finish_auth_notification(claim(130002), true).unwrap();
+    db.batch_execute("DROP TRIGGER reject_incident ON security_incidents")
+        .unwrap();
+    let job = claim(&mut store, 60002);
+    store.finish_auth_notification(job, false).unwrap();
+    db.batch_execute("CREATE TRIGGER reject_recovery BEFORE UPDATE ON security_incidents FOR EACH ROW EXECUTE FUNCTION skip_write();").unwrap();
+    let job = claim(&mut store, 70002);
+    assert!(store.finish_auth_notification(job, true).is_err());
+    db.batch_execute("DROP TRIGGER reject_recovery ON security_incidents")
+        .unwrap();
+    let job = claim(&mut store, 130002);
+    store.finish_auth_notification(job, true).unwrap();
     let incident = store
         .security_incidents("lab", None, None, 1)
         .unwrap()
@@ -867,6 +771,4 @@ fn suppressed_incident_writes_roll_back_auth_counters_and_notification_settlemen
         (incident.first_at_ms, incident.recovered_at_ms),
         (60002, Some(130002))
     );
-    drop((store, db));
-    fs::remove_file(path).unwrap();
 }

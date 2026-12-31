@@ -7,14 +7,14 @@ use iota_http::{
     UserDirectory, serve_with_shutdown,
 };
 use iota_storage::{
-    PolicyFingerprints, PolicyRejection, PolicySummary, SqliteSiteStore, StorageError,
+    PolicyFingerprints, PolicyRejection, PolicySummary, StorageError, TimescaleDbConfig,
 };
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::watch, task::spawn_blocking};
 
 use super::{
-    ConfigError, HttpSection, RuntimeError, SiteConfig, SiteSection, archive::ArchivePolicy,
-    notify::Notifier, unix_time_ms,
+    ConfigError, HttpSection, RuntimeError, SiteConfig, archive::ArchivePolicy, notify::Notifier,
+    unix_time_ms,
 };
 
 struct Snapshot {
@@ -95,21 +95,22 @@ impl Snapshot {
 }
 
 fn audit_policy(
-    site: &SiteSection,
+    shared: &SharedSiteService,
     revision: u64,
     decision: Result<&Snapshot, PolicyRejection>,
 ) -> Result<(), StorageError> {
-    let mut store = SqliteSiteStore::open_for_recovery(&site.database_path)?;
-    store.record_policy_with_destination(
-        &site.id,
-        unix_time_ms(),
-        revision,
-        decision.map(|s| (&s.summary, &s.fingerprints)),
-        decision
-            .ok()
-            .and_then(|s| s.notifier.as_ref())
-            .map(Notifier::destination),
-    )?;
+    let mut service = shared.lock().map_err(|_| StorageError::BackendPoisoned)?;
+    service
+        .record_policy_with_destination(
+            unix_time_ms(),
+            revision,
+            decision.map(|s| (&s.summary, &s.fingerprints)),
+            decision
+                .ok()
+                .and_then(|s| s.notifier.as_ref())
+                .map(Notifier::destination),
+        )
+        .map_err(|_| StorageError::InvalidOperation)?;
     Ok(())
 }
 
@@ -117,7 +118,8 @@ type Updates = watch::Receiver<Arc<Snapshot>>;
 
 pub(super) struct SecurityRuntime {
     active: Option<watch::Sender<Arc<Snapshot>>>,
-    site: SiteSection,
+    shared: SharedSiteService,
+    database: Option<TimescaleDbConfig>,
     #[cfg(unix)]
     reload: Option<Reload>,
 }
@@ -127,17 +129,16 @@ impl SecurityRuntime {
         config: &SiteConfig,
         path: Option<PathBuf>,
         shared: &SharedSiteService,
+        database: Option<TimescaleDbConfig>,
     ) -> Result<Self, RuntimeError> {
-        let mut site = config.site.clone();
+        // An injected service has no independently verified snapshot target.
+        if database.is_none() && config.http.audit_archive.is_some() {
+            return Err(ConfigError::Invalid(
+                "automatic audit archives require the site's TimescaleDB connection target".into(),
+            )
+            .into());
+        }
         let active = if config.http.manage_accounts {
-            // A caller-supplied service may have a different configured path.
-            // Maintenance must follow the same SQLite file as authentication.
-            site.database_path = shared
-                .lock()
-                .map_err(|_| HttpConfigError::AccountInitialization)?
-                .database_path()
-                .ok_or(HttpConfigError::AccountInitialization)?
-                .to_owned();
             Some(watch::channel(Arc::new(Snapshot::prepare(&config.http, 1)?)).0)
         } else {
             None
@@ -148,10 +149,11 @@ impl SecurityRuntime {
             #[cfg(unix)]
             reload: path
                 .filter(|_| active.is_some())
-                .map(|p| Reload::new(config, p))
+                .map(|p| Reload::new(config, p, database.is_some()))
                 .transpose()?,
             active,
-            site,
+            database,
+            shared: Arc::clone(shared),
         })
     }
 
@@ -168,10 +170,10 @@ impl SecurityRuntime {
             return Ok(());
         };
         let startup = Arc::clone(&active.borrow());
-        let site = self.site.clone();
+        let shared = Arc::clone(&self.shared);
         spawn_blocking(move || {
-            advance_deadlines(&site)?;
-            audit_policy(&site, 1, Ok(&startup))
+            advance_deadlines(&shared)?;
+            audit_policy(&shared, 1, Ok(&startup))
         })
         .await
         .map_err(|_| RuntimeError::PolicyAudit)?
@@ -188,15 +190,16 @@ impl SecurityRuntime {
         let Some(active) = self.active else {
             return http.await;
         };
-        let deadlines = maintain_deadlines(active.subscribe(), self.site.clone());
-        let archive = maintain_archives(active.subscribe(), self.site.clone());
-        let notifications = deliver_notifications(active.subscribe(), self.site.clone());
+        let deadlines = maintain_deadlines(active.subscribe(), Arc::clone(&self.shared));
+        let archive =
+            maintain_archives(active.subscribe(), Arc::clone(&self.shared), self.database);
+        let notifications = deliver_notifications(active.subscribe(), Arc::clone(&self.shared));
         let serve = async move {
             #[cfg(unix)]
             let result = if let Some(reload) = self.reload {
                 tokio::select! {
                     result = http => result,
-                    never = reload.run(&active, self.site) => match never {},
+                    never = reload.run(&active, Arc::clone(&self.shared)) => match never {},
                 }
             } else {
                 http.await
@@ -217,16 +220,18 @@ struct Reload {
     signal: tokio::signal::unix::Signal,
     path: PathBuf,
     initial: SiteConfig,
+    can_archive: bool,
 }
 
 #[cfg(unix)]
 impl Reload {
-    fn new(config: &SiteConfig, path: PathBuf) -> std::io::Result<Self> {
+    fn new(config: &SiteConfig, path: PathBuf, can_archive: bool) -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
             signal: signal(SignalKind::hangup())?,
             path,
             initial: config.clone(),
+            can_archive,
         })
     }
 
@@ -236,7 +241,8 @@ impl Reload {
         mut initial: SiteConfig,
         revision: u64,
     ) -> Result<Snapshot, PolicyRejection> {
-        let next = super::load_config(path).map_err(|_| PolicyRejection::InvalidConfig)?;
+        let next =
+            super::load_timescaledb_config(path).map_err(|_| PolicyRejection::InvalidConfig)?;
         let http = &next.http;
         initial.http.security = http.security;
         initial.http.escalation = http.escalation;
@@ -260,24 +266,30 @@ impl Reload {
     async fn run(
         mut self,
         active: &watch::Sender<Arc<Snapshot>>,
-        site: SiteSection,
+        shared: SharedSiteService,
     ) -> std::convert::Infallible {
         let mut revision = 1;
         while self.signal.recv().await.is_some() {
             let path = self.path.clone();
             let initial = self.initial.clone();
-            let site = site.clone();
+            let can_archive = self.can_archive;
+            let shared = Arc::clone(&shared);
             let publish = active.clone();
             // A graceful shutdown cannot cancel publication between the audit
             // commit and the watch update: both happen in the same worker.
             let next = spawn_blocking(move || {
-                let candidate = Self::read(path, initial, revision + 1);
+                let candidate = Self::read(path, initial, revision + 1).and_then(|snapshot| {
+                    if !can_archive && snapshot.archive.is_some() {
+                        return Err(PolicyRejection::RestartRequired);
+                    }
+                    Ok(snapshot)
+                });
                 let effective = if candidate.is_ok() {
                     revision + 1
                 } else {
                     revision
                 };
-                audit_policy(&site, effective, candidate.as_ref().map_err(|e| *e))?;
+                audit_policy(&shared, effective, candidate.as_ref().map_err(|e| *e))?;
                 if let Ok(snapshot) = candidate {
                     publish.send_replace(Arc::new(snapshot));
                     Ok::<_, StorageError>(true)
@@ -316,22 +328,36 @@ async fn wait(updates: &mut Updates, delay: Option<Duration>) -> bool {
     }
 }
 
-async fn maintain_archives(mut updates: Updates, site: SiteSection) {
+async fn maintain_archives(
+    mut updates: Updates,
+    shared: SharedSiteService,
+    database: Option<TimescaleDbConfig>,
+) {
+    let Some(database) = database else {
+        return;
+    };
     loop {
         let config = updates.borrow_and_update().archive.clone();
         let delay = if let Some(config) = config {
-            let target = site.clone();
+            let target = database.clone();
+            let service = Arc::clone(&shared);
             let result = spawn_blocking(move || {
-                let result = config.maintain(&target.database_path, &target.id, unix_time_ms());
+                let site = service
+                    .lock()
+                    .map_err(|_| "site service unavailable")?
+                    .site_id()
+                    .to_owned();
+                // Read the snapshot on its own connection without holding the service lock.
+                let result = config.maintain(&target, &site, unix_time_ms());
                 // A poll before the next deadline is not evidence of recovery.
-                if !matches!(result, Ok((false, _))) {
-                    let recorded = SqliteSiteStore::open_for_recovery(&target.database_path)
-                        .and_then(|mut db| {
-                            db.record_archive_result(&target.id, unix_time_ms(), result.is_ok())
-                        });
-                    if recorded.is_err() {
-                        eprintln!("iota: automatic archive status unavailable");
-                    }
+                if !matches!(result, Ok((false, _)))
+                    && !service.lock().is_ok_and(|mut service| {
+                        service
+                            .record_archive_result(unix_time_ms(), result.is_ok())
+                            .is_ok()
+                    })
+                {
+                    eprintln!("iota: automatic archive status unavailable");
                 }
                 result
             })
@@ -357,20 +383,23 @@ async fn maintain_archives(mut updates: Updates, site: SiteSection) {
     }
 }
 
-fn advance_deadlines(site: &SiteSection) -> Result<(), StorageError> {
-    let mut db = SqliteSiteStore::open_for_recovery(&site.database_path)?;
+fn advance_deadlines(shared: &SharedSiteService) -> Result<(), StorageError> {
+    let mut service = shared.lock().map_err(|_| StorageError::BackendPoisoned)?;
     let now = unix_time_ms();
-    db.expire_notification_leases(&site.id, now)?;
-    db.escalate_security_incidents(&site.id, now)?;
-    db.rotate_duty(&site.id, now)?;
+    service
+        .maintain_security_deadlines(now)
+        .map_err(|error| match error {
+            iota_site_service::ServiceError::Storage(error) => error,
+            _ => StorageError::InvalidOperation,
+        })?;
     Ok(())
 }
 
 // Independent of the HTTP sender: a slow or disabled webhook must never delay
 // human deadlines. The initial pass runs before the first HTTP request.
-async fn maintain_deadlines(mut updates: Updates, site: SiteSection) {
+async fn maintain_deadlines(mut updates: Updates, shared: SharedSiteService) {
     while wait(&mut updates, Some(Duration::from_secs(1))).await {
-        let target = site.clone();
+        let target = Arc::clone(&shared);
         if !matches!(
             spawn_blocking(move || advance_deadlines(&target)).await,
             Ok(Ok(()))
@@ -380,13 +409,13 @@ async fn maintain_deadlines(mut updates: Updates, site: SiteSection) {
     }
 }
 
-async fn deliver_notifications(mut updates: Updates, site: SiteSection) {
+async fn deliver_notifications(mut updates: Updates, shared: SharedSiteService) {
     loop {
         let notifier = updates.borrow_and_update().notifier.clone();
         let delay = if let Some(notifier) = notifier {
             Some(
                 match notifier
-                    .deliver_due(&site.database_path, &site.id, unix_time_ms())
+                    .deliver_due(Arc::clone(&shared), unix_time_ms())
                     .await
                 {
                     Ok(true) => Duration::from_millis(100),

@@ -1,5 +1,8 @@
 //! HTTP contracts for online account changes on a running site.
 
+mod common;
+use common::TestDb;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -39,8 +42,32 @@ fn router(service: SiteService, managed: bool) -> Router {
     .unwrap()
 }
 
-fn app() -> Router {
-    router(SiteService::open_in_memory("lab").unwrap(), true)
+fn assert_no_plaintext_tokens(db: &TestDb, secrets: &[&str]) {
+    db.run(|client| {
+        for table in [
+            "account_revisions",
+            "account_token_deadlines",
+            "http_sessions",
+            "http_auth_history",
+            "http_auth_limits",
+            "operation_audit",
+            "operation_results",
+        ] {
+            for row in client
+                .query(&format!("SELECT row_to_json(t)::text FROM {table} t"), &[])
+                .unwrap()
+            {
+                let record = row.get::<_, String>(0);
+                for secret in secrets {
+                    assert!(!record.contains(secret), "plaintext credential in {table}");
+                }
+            }
+        }
+    });
+}
+
+fn app(db: &TestDb) -> Router {
+    router(db.service(), true)
 }
 
 fn request(token: &str, path: &str, payload: Option<Value>) -> Request<Body> {
@@ -106,7 +133,10 @@ fn revision(n: u64) -> Value {
 
 #[tokio::test]
 async fn role_changes_apply_to_the_same_token_and_preserve_audit_history() {
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let mut service = db.service();
     service
         .record_linux_agent_status("host", "disk_low", 100)
         .unwrap();
@@ -166,7 +196,10 @@ async fn role_changes_apply_to_the_same_token_and_preserve_audit_history() {
 
 #[tokio::test]
 async fn management_grants_require_the_admin_role_and_end_on_demotion() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     let promote = json!({"expected_revision":1, "roles":["admin"]});
     manage(&app, "/sam/roles", promote, 200).await;
     get(&app, USER, ACCOUNTS, 200).await;
@@ -193,7 +226,10 @@ async fn management_grants_require_the_admin_role_and_end_on_demotion() {
 
 #[tokio::test]
 async fn issuance_rotation_revocation_and_reactivation_never_reveal_old_secrets() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     let create = json!({"actor_id": "on-call", "roles": ["viewer"]});
     let created = manage(&app, "", create.clone(), 200).await;
     let end = created["account"]["token_expires_at_ms"].as_u64().unwrap();
@@ -274,7 +310,10 @@ async fn issuance_rotation_revocation_and_reactivation_never_reveal_old_secrets(
 
 #[tokio::test]
 async fn only_managed_site_admins_can_manage_other_accounts() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     let remote = ACCOUNTS.replace("/lab/", "/other/");
     let create = json!({"actor_id":"new", "roles":["admin"]});
     get(&app, ROOT, &remote, 404).await;
@@ -307,7 +346,8 @@ async fn only_managed_site_admins_can_manage_other_accounts() {
     let accounts = get(&app, ROOT, ACCOUNTS, 200).await;
     assert_eq!(accounts["items"].as_array().unwrap().len(), 2);
     assert_eq!(get(&app, ROOT, ME, 200).await["account_revision"], 1);
-    let static_app = router(SiteService::open_in_memory("lab").unwrap(), false);
+    let static_db = TestDb::new_async().await.unwrap();
+    let static_app = router(static_db.service(), false);
     let me = get(&static_app, ROOT, ME, 200).await;
     assert!(me.get("account_revision").is_none());
     assert!(me["permissions"].get("account_manage").is_none());
@@ -317,7 +357,10 @@ async fn only_managed_site_admins_can_manage_other_accounts() {
 
 #[tokio::test]
 async fn invalid_inputs_missing_accounts_and_stale_revisions_preserve_existing_grants() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     let original = get(&app, ROOT, ACCOUNTS, 200).await;
     for roles in [
         json!([]),
@@ -366,10 +409,11 @@ async fn invalid_inputs_missing_accounts_and_stale_revisions_preserve_existing_g
 
 #[tokio::test]
 async fn restarting_with_the_original_bootstrap_does_not_resurrect_revoked_tokens() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("site.sqlite");
-    let open = || router(SiteService::open(&path, "lab").unwrap(), true);
-    let legacy = router(SiteService::open(&path, "lab").unwrap(), false);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let open = || router(db.service(), true);
+    let legacy = router(db.service(), false);
     get(&legacy, ROOT, ME, 200).await;
     let app = open();
     manage(&app, "/sam/revoke", revision(1), 200).await;
@@ -388,7 +432,7 @@ async fn restarting_with_the_original_bootstrap_does_not_resurrect_revoked_token
     drop(app);
 
     // Losing the management flag on restart must not re-enable the original token.
-    let stale = SiteService::open(&path, "lab").unwrap();
+    let stale = db.service();
     assert!(matches!(
         iota_http::router(stale, ROOT),
         Err(HttpConfigError::ManagedRequired)
@@ -410,19 +454,15 @@ async fn restarting_with_the_original_bootstrap_does_not_resurrect_revoked_token
     assert_eq!(audit["items"][0]["actor_id"], "backup");
     assert_eq!(audit["items"][0]["target"], "root");
     drop(app);
-    let bytes = std::fs::read(path).unwrap();
-    for secret in [ROOT, USER, backup] {
-        assert!(
-            !bytes
-                .windows(secret.len())
-                .any(|window| window == secret.as_bytes())
-        );
-    }
+    assert_no_plaintext_tokens(&db, &[ROOT, USER, backup]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_issue_requests_only_return_one_valid_token_for_one_revision() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     let issue = || {
         let req = request(ROOT, &format!("{ACCOUNTS}/sam/issue"), Some(revision(1)));
         let app = app.clone();
@@ -466,7 +506,10 @@ async fn revocation_or_demotion_during_body_upload_prevents_alert_commit() {
         ("issue", 401),
         ("session", 401),
     ] {
-        let mut service = SiteService::open_in_memory("lab").unwrap();
+        let Some(db) = TestDb::new_async().await else {
+            return;
+        };
+        let mut service = db.service();
         service
             .record_linux_agent_status("host", "disk_low", 100)
             .unwrap();
@@ -582,7 +625,10 @@ async fn revocation_or_demotion_during_body_upload_prevents_alert_commit() {
 
 #[tokio::test]
 async fn binding_managed_users_closes_existing_static_access_and_blocks_downgrades() {
-    let service = shared_service(SiteService::open_in_memory("lab").unwrap());
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let service = shared_service(db.service());
     let bind = |users| {
         router_with_users(
             service.clone(),
@@ -625,9 +671,10 @@ async fn revoke(app: &Router, token: &str, issued: &Value, status: u16) {
 
 #[tokio::test]
 async fn session_scope_live_grants_and_single_logout_survive_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("site.sqlite");
-    let open = || router(SiteService::open(&path, "lab").unwrap(), true);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let open = || router(db.service(), true);
     let app = open();
     let parent = get(&app, USER, ME, 200).await;
     assert!(parent["session_id"].is_null() && parent["session_expires_at_ms"].is_null());
@@ -700,20 +747,23 @@ async fn session_scope_live_grants_and_single_logout_survive_restart() {
             .any(|r| r["action"] == "session.create" && r["target"] == session_target)
     );
     drop(app);
-    let bytes = std::fs::read(path).unwrap();
+    assert_no_plaintext_tokens(&db, &[one, two, root_session]);
     for secret in [one, two, root_session] {
         assert!(!audit.to_string().contains(secret) && !own.to_string().contains(secret));
-        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
     }
 }
 
 #[tokio::test]
 async fn only_managed_primary_tokens_can_exchange_and_clients_cannot_set_expiry() {
-    let legacy = router(SiteService::open_in_memory("lab").unwrap(), false);
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let legacy_db = TestDb::new_async().await.unwrap();
+    let legacy = router(legacy_db.service(), false);
     get(&legacy, ROOT, SESSIONS, 403).await;
     get(&legacy, ROOT, AUTH_ALERTS, 403).await;
     call(&legacy, request(ROOT, SESSIONS, Some(json!({}))), 403).await;
-    let app = app();
+    let app = app(&db);
     for payload in [
         json!([]),
         json!({"actor_id":"root"}),
@@ -737,7 +787,10 @@ async fn only_managed_primary_tokens_can_exchange_and_clients_cannot_set_expiry(
 
 #[tokio::test]
 async fn failed_logins_are_aggregated_for_auditors_without_untrusted_input() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     let wrong = "bad-credential-for-auth-test";
     get(&app, wrong, &ME.replace("lab", "other"), 404).await;
     get(&app, USER, AUTH_ALERTS, 403).await;
@@ -770,15 +823,16 @@ async fn failed_logins_are_aggregated_for_auditors_without_untrusted_input() {
 
 #[tokio::test]
 async fn primary_expiry_caps_sessions_and_restart_never_renews_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("site.sqlite");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let users = UserDirectory::new("lab", vec![("root".into(), ROOT.into(), vec![Role::Admin])])
         .unwrap()
         .managed()
         .with_lifetimes(1, 60)
         .unwrap();
     let app = router_with_users(
-        shared_service(SiteService::open(&path, "lab").unwrap()),
+        shared_service(db.service()),
         users,
         HealthState::new(),
         PointCatalog::new(),
@@ -795,7 +849,7 @@ async fn primary_expiry_caps_sessions_and_restart_never_renews_them() {
     get(&app, session, ME, 200).await;
     drop(app);
     tokio::time::sleep(std::time::Duration::from_millis(1010)).await;
-    let app = router(SiteService::open(&path, "lab").unwrap(), true);
+    let app = router(db.service(), true);
     for token in [ROOT, session] {
         get(&app, token, ME, 401).await;
         call(&app, request(token, SESSIONS, Some(json!({}))), 401).await;
@@ -816,8 +870,9 @@ fn peer_request(token: &str, path: &str, address: &str) -> Request<Body> {
 
 #[tokio::test]
 async fn source_limit_precedes_authentication_survives_restart_and_isolates_peers() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("site.sqlite");
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let open = || {
         let users =
             UserDirectory::new("lab", vec![("root".into(), ROOT.into(), vec![Role::Admin])])
@@ -830,7 +885,7 @@ async fn source_limit_precedes_authentication_survives_restart_and_isolates_peer
                 })
                 .unwrap();
         router_with_users(
-            shared_service(SiteService::open(&path, "lab").unwrap()),
+            shared_service(db.service()),
             users,
             HealthState::new(),
             PointCatalog::new(),
@@ -906,7 +961,10 @@ async fn source_limit_precedes_authentication_survives_restart_and_isolates_peer
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_unauthorized_requests_share_one_budget_without_extending_it() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     let mut pending = Vec::new();
     for _ in 0..16 {
         pending.push(tokio::spawn(app.clone().oneshot(peer_request(

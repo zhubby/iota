@@ -10,7 +10,7 @@ services:
     volumes:
       - ${IOTA_HOME:?Set IOTA_HOME}/timescaledb:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -31,7 +31,6 @@ services:
       timescaledb:
         condition: service_healthy
     environment:
-      IOTA_CONFIG_SITE__DATABASE_BACKEND: timescaledb
       IOTA_CONFIG_SITE__DATABASE_URL_FILE: /run/secrets/timescaledb_url
     read_only: true
     cap_drop: [ALL]
@@ -48,5 +47,3 @@ services:
 secrets:
   timescaledb_password:
     file: ${IOTA_HOME:?Set IOTA_HOME}/timescaledb.password
-  timescaledb_url:
-    file: ${IOTA_HOME:?Set IOTA_HOME}/timescaledb.url

@@ -1,7 +1,7 @@
 # IoTA 单站点进程配置。令牌和 Broker 密码只通过环境变量提供。
 [site]
 id = "lab"
-database_path = "site.sqlite"
+database_url_env = "IOTA_TIMESCALE_URL"
 
 [http]
 # 多人使用时请参考 site-users.toml，为每人配置独立的 [[http.users]] 和令牌。

@@ -1,4 +1,8 @@
 //! Several users share one router, never an identity or a permission cache.
+
+mod common;
+use common::TestDb;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -9,7 +13,6 @@ use iota_http::{
     ActorContext, HealthState, HttpConfigError, Role, UserDirectory, router_with_actor,
     router_with_users, shared_service,
 };
-use iota_site_service::SiteService;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -39,8 +42,8 @@ fn directory() -> UserDirectory {
     .unwrap()
 }
 
-fn app() -> Router {
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+fn app(db: &TestDb) -> Router {
+    let mut service = db.service();
     service
         .record_linux_agent_status("host", "disk_low", 100)
         .unwrap();
@@ -114,7 +117,10 @@ fn invalid_or_ambiguous_grants_are_rejected() {
 
 #[tokio::test]
 async fn every_role_exposes_only_its_own_grants_and_enforces_them_before_body_parsing() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     for (id, roles, allowed) in [
         ("read", vec!["viewer"], vec![]),
         ("first", vec!["operator"], vec!["alert_handle"]),
@@ -212,7 +218,10 @@ async fn every_role_exposes_only_its_own_grants_and_enforces_them_before_body_pa
 #[tokio::test]
 async fn ambiguous_or_cross_site_credentials_cannot_reach_even_basic_queries_or_create_audit_rows()
 {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     for token in ["test-first", "test-root"] {
         let mut req = request("first", ACTIONS, "POST", "{");
         req.headers_mut()
@@ -237,7 +246,7 @@ async fn ambiguous_or_cross_site_credentials_cannot_reach_even_basic_queries_or_
         json!([])
     );
     let outside = router_with_actor(
-        shared_service(SiteService::open_in_memory("lab").unwrap()),
+        shared_service(db.service()),
         "test-foreign",
         HealthState::new(),
         PointCatalog::new(),
@@ -274,7 +283,10 @@ async fn ambiguous_or_cross_site_credentials_cannot_reach_even_basic_queries_or_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_operators_keep_distinct_identities_on_conflict_replay_and_handoff() {
-    let app = app();
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
+    let app = app(&db);
     let ack = json!({"agent_id":"host","code":"disk_low","occurred_at_ms":100,
         "action":"acknowledge","expected_revision":0,"request_id":"handoff","note":"private note"});
     let send = |actor| {

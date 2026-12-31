@@ -29,7 +29,7 @@ export IOTA_FLEET_PKI="$PWD"
 ## 安装、激活和诊断
 
 1. 管理员在「设备接入」填写稳定 ID、分组和目标架构。设备 ID 用小写字母开头，只含小写字母、数字、下划线或连字符，最长 48 位。分组和版本标签以字母或数字开头，可含点、下划线或连字符，最长 64 位。可选架构为 `aarch64`、`x86_64`、`armv7l`、`riscv64`。
-2. 通过可信渠道交付仅显示一次的激活码。15 分钟后到期，SQLite 只存摘要。丢失或超时可在设备详情重发。重发同时使旧身份失效、撤销待处理的任务，并暂停该设备 ID 的事件摄取，直至重新激活。使用已有 MQTT 设备 ID 前应预留维护窗口。
+2. 通过可信渠道交付仅显示一次的激活码。15 分钟后到期，TimescaleDB 只存摘要。丢失或超时可在设备详情重发。重发同时使旧身份失效、撤销待处理的任务，并暂停该设备 ID 的事件摄取，直至重新激活。使用已有 MQTT 设备 ID 前应预留维护窗口。
 3. 在 Linux 设备用独立非 root 账号运行 [安装脚本](../examples/fleet/install.sh)。在仓库外按 [device.json](../examples/fleet/device.json) 填写真实站点地址与设备 ID。目标目录必须不存在，已有文件不会被替换。最后一个参数是已独立验证的初始可执行文件。
 
 ```sh
@@ -58,7 +58,7 @@ python3 examples/fleet/fleet.py sign --version 1.2.3 --arch aarch64 \
   --key /offline/release.key /staging/iota-linux-agent /staging/update.json
 ```
 
-1. 管理员在「软件升级」上传 `update.json`。站点校验 SHA-256 和签名后将整个版本包保存到 SQLite。已存在的版本与架构组合不能覆盖。版本号是不可变标签，不会校验语义版本的先后顺序。
+1. 管理员在「软件升级」上传 `update.json`。站点校验 SHA-256 和签名后将整个版本包保存到 TimescaleDB。已存在的版本与架构组合不能覆盖。版本号是不可变标签，不会校验语义版本的先后顺序。
 2. 选择分组、架构匹配的版本和本批台数。默认先试一台，每次最多 100 台，按设备 ID 排序。仅未过期、已激活、没有在途任务且从未领取过该版本任务的设备可入选。有任务时禁止移动分组。同一设备同一版本只会分派一次，失败后须换新版本。没有候选时返回 409。再次提交会扩大到下一批，遇到网络超时先核对进度。
 3. 设备侧执行 `"$root/fleet.py" --root "$root" update`。设备再次校验架构、版本、摘要和本机固定公钥的签名，通过后把文件写入同目录，保存恢复记录，以原子替换方式切换 `current` 链接。站点不提供命令字符串，版本包由签名方负责审核。仅在隔离的非特权账号下执行。
 4. 默认启动检查只执行 `current --help`，验证程序可启动。已有守护进程需明确使用 `current` 作为启动路径，且需要额外的本机重启检查。对已配置的同一账号 systemd 用户服务，可审阅后把 [restart-and-check](../examples/fleet/restart-and-check) 安装为 `$root/restart-and-check`，权限 0700。它会重启固定的用户服务，检查活动状态及实际进程文件。现场还应增加新采样回读。不要把此脚本用于其他账号的系统服务。
@@ -78,17 +78,18 @@ python3 examples/fleet/fleet.py sign --version 1.2.3 --arch aarch64 \
 
 版本签名使用 OpenSSL SHA-256 对 UTF-8 描述符 `iota-linux-agent-v1\n{version}\n{arch}\n{sha256}\n` 签名。设备使用当前证书对应的私钥签署 `iota-fleet-v1\n{site_id}\n{device_id}\n{serial}\n{seq}\n{body}`，其中 `body` 是原始 JSON 字符串。站点按签发时固定的公钥验签，再在同一事务中复查序列号、到期时间和严格递增计数器。轮换要求新公钥。设备凭证只授权上述四个动作。
 
-`fleet_devices`、`fleet_releases`、`fleet_jobs`、`fleet_history` 随站点 SQLite 初始化。升级前备份并规划空间，版本包以 Base64 保存。保留历史版本后数据库体积随包数量增长。
+`fleet_devices`、`fleet_releases`、`fleet_jobs`、`fleet_history` 随站点 TimescaleDB 初始化。升级前备份并规划空间，版本包以 Base64 保存。保留历史版本后数据库体积随包数量增长。
 
 ## 本地验证
 
-从仓库根目录使用当前嵌入工作台构建站点，再运行以下检查。
+按[开发验证](../README.md#开发验证)准备可销毁的 TimescaleDB 测试库。进程测试需要 Python 3.11 以上版本、OpenSSL 3 和 `psycopg[binary]`，浏览器回归还需要 Playwright 和 Chrome。使用已激活的 Python 虚拟环境，从仓库根目录运行以下检查。
 
 ```sh
+: "${IOTA_TIMESCALE_TEST_URL:?请先配置独立的 TimescaleDB 测试库}"
 cargo build --locked -p iota
 cargo test --locked -p iota-storage --test fleet
 PYTHONDONTWRITEBYTECODE=1 python3 examples/fleet/test_fleet.py
 PYTHONDONTWRITEBYTECODE=1 python3 examples/fleet/test_browser.py
 ```
 
-[存储测试](../crates/iota-storage/tests/fleet.rs)覆盖过期边界、站点隔离、重放、退役和事件回滚。[进程测试](../examples/fleet/test_fleet.py)使用临时数据库、OpenSSL 测试证书和本机可执行替身，覆盖安装防覆盖、激活、轮换、站点重启、跨设备拒绝、分组、验签、切换和回退。[浏览器测试](../examples/fleet/test_browser.py)使用 Python Playwright 和 Chrome，覆盖登录后登记、上传、分批、进度、退役及 360 像素宽度。实际 Linux systemd 重启、断电恢复、远程 HTTPS 和实板升级尚待单独验证。
+[存储测试](../crates/iota-storage/tests/fleet.rs)覆盖过期边界、站点隔离、重放、退役和事件回滚。[进程测试](../examples/fleet/test_fleet.py)使用独立的 TimescaleDB schema、OpenSSL 测试证书和本机可执行替身，覆盖安装防覆盖、激活、轮换、站点重启、跨设备拒绝、分组、验签、切换和回退。[浏览器测试](../examples/fleet/test_browser.py)使用 Python Playwright 和 Chrome，覆盖登录后登记、上传、分批、进度、退役及 360 像素宽度。实际 Linux systemd 重启、断电恢复、远程 HTTPS 和实板升级尚待单独验证。

@@ -23,11 +23,11 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+postgres.workspace = true
 reqwest.workspace = true
 fs2.workspace = true
 sha2.workspace = true
 iota-storage.workspace = true
-rusqlite.workspace = true
 tempfile.workspace = true
 iota-core.workspace = true
 iota-protocol.workspace = true

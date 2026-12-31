@@ -2,13 +2,16 @@
 
 #![cfg(unix)]
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
+use common::TestDb;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 use iota_device::{LinuxAgentBinding, LinuxAgentHealth as Health, LinuxAgentIpcFrame as Frame};
 use iota_http::{HealthState, shared_service};
 use iota_site_runtime::{RunReport, RuntimeError, SiteConfig, SiteProcess};
 use iota_site_service::SiteService;
-use rusqlite::Connection;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -27,10 +30,10 @@ struct Site {
 }
 
 impl Site {
-    fn start(root: &Path) -> Self {
+    fn start(root: &Path, db: &TestDb) -> Self {
         let mut config = SiteConfig::default();
         config.http.bind.set_port(0);
-        config.site.database_path = root.join("site.sqlite");
+        config.site.database_url = Some(db.url.clone());
         config.linux_agent.enabled = true;
         config.linux_agent.socket_path = root.join("agent.sock");
         config.linux_agent.socket_mode = 0o660;
@@ -44,7 +47,7 @@ impl Site {
         let socket = &config.linux_agent.socket_path;
         let listener = UnixListener::bind(socket).unwrap();
         fs::set_permissions(socket, fs::Permissions::from_mode(0o660)).unwrap();
-        let service = SiteService::open(&config.site.database_path, &config.site.id).unwrap();
+        let service = SiteService::open_timescaledb(&db.url, &config.site.id).unwrap();
         let site = SiteProcess::new(config).unwrap();
         let health = site.health();
         let (stop, stopped) = oneshot::channel();
@@ -95,27 +98,31 @@ async fn expect_ack(peer: &mut UnixStream, at: u64, health: Health, boot: u64) {
     assert_eq!(received, expected);
 }
 
-fn alerts(root: &Path) -> Vec<(String, i64)> {
-    // Use an independent connection so an uncommitted write cannot satisfy the test.
-    let database = Connection::open(root.join("site.sqlite")).unwrap();
-    database
-        .prepare(
-            "SELECT code, occurred_at_ms FROM site_health_alerts
+fn alerts(db: &TestDb) -> Vec<(String, i64)> {
+    // An independent connection can only observe committed writes.
+    db.run(|client| {
+        client
+            .query(
+                "SELECT code, occurred_at_ms FROM site_health_alerts
              WHERE site_id='lab' AND agent_id='host-01'
                AND code IN ('disk_low', 'disk_recovered', 'degraded')
              ORDER BY occurred_at_ms",
-        )
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    })
 }
 
 #[tokio::test]
 async fn queued_retry_gets_a_new_receipt_but_only_one_durable_row() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let site = Site::start(dir.path());
+    let site = Site::start(dir.path(), &db);
     let mut first = site.accept().await;
     // The legacy event is unacknowledged. The first receipt must match the queued event.
     let mut frames = Frame::health(100, Health::Degraded).encode().unwrap();
@@ -127,7 +134,7 @@ async fn queued_retry_gets_a_new_receipt_but_only_one_durable_row() {
     first.write_all(&frames).await.unwrap();
     expect_ack(&mut first, 200, Health::DiskLow, 7).await;
     let mut expected = vec![("degraded".into(), 100), ("disk_low".into(), 200)];
-    assert_eq!(alerts(dir.path()), expected);
+    assert_eq!(alerts(&db), expected);
     drop(first);
 
     // The sender failed before checkpointing the receipt. Its new connection
@@ -143,31 +150,39 @@ async fn queued_retry_gets_a_new_receipt_but_only_one_durable_row() {
     assert!(site.health.snapshot().is_ready());
     site.shutdown().await;
     expected.push(("disk_recovered".into(), 300));
-    assert_eq!(alerts(dir.path()), expected);
+    assert_eq!(alerts(&db), expected);
 }
 
 #[tokio::test]
 async fn peer_gone_before_commit_does_not_disable_the_worker_or_duplicate_the_alert() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let site = Site::start(dir.path());
-    let mut first = site.accept().await;
-    // Hold the writer lock until the peer has closed its end of the socket.
-    // Commit can then succeed, but its receipt has no listener.
-    let lock = Connection::open(dir.path().join("site.sqlite")).unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    first
-        .write_all(
-            &Frame::queued_health(100, Health::DiskLow, 1)
-                .encode()
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    drop(first);
-    lock.execute_batch("COMMIT").unwrap();
+    let site = Site::start(dir.path(), &db);
+    let mut first = site.accept().await.into_std().unwrap();
+    // A SHARE lock conflicts with INSERT. The receipt has no listener by the
+    // time the site worker can persist the alert.
+    db.run(|client| {
+        use std::io::Write;
+        let mut tx = client.transaction().unwrap();
+        tx.batch_execute("LOCK TABLE site_health_alerts IN SHARE MODE")
+            .unwrap();
+        first.set_nonblocking(false).unwrap();
+        first.set_write_timeout(Some(DEADLINE)).unwrap();
+        first
+            .write_all(
+                &Frame::queued_health(100, Health::DiskLow, 1)
+                    .encode()
+                    .unwrap(),
+            )
+            .unwrap();
+        drop(first);
+        tx.commit().unwrap();
+    });
     let mut second = site.accept().await;
     let expected = vec![("disk_low".into(), 100)];
-    assert_eq!(alerts(dir.path()), expected);
+    assert_eq!(alerts(&db), expected);
     second
         .write_all(
             &Frame::queued_health(100, Health::DiskLow, 2)
@@ -179,27 +194,29 @@ async fn peer_gone_before_commit_does_not_disable_the_worker_or_duplicate_the_al
     expect_ack(&mut second, 100, Health::DiskLow, 2).await;
     assert!(site.health.snapshot().is_ready());
     site.shutdown().await;
-    assert_eq!(alerts(dir.path()), expected);
+    assert_eq!(alerts(&db), expected);
 }
 
 #[tokio::test]
-async fn sqlite_commit_failure_closes_connection_without_ack_and_lowers_readiness() {
+async fn postgres_commit_failure_closes_connection_without_ack_and_lowers_readiness() {
+    let Some(db) = TestDb::new_async().await else {
+        return;
+    };
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let site = Site::start(dir.path());
+    let site = Site::start(dir.path(), &db);
     let mut peer = site.accept().await;
-    // Force SQLite to fail at COMMIT, after the insert has succeeded.
-    Connection::open(dir.path().join("site.sqlite"))
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE commit_guard(
-                 id INTEGER PRIMARY KEY,
-                 parent INTEGER REFERENCES commit_guard(id) DEFERRABLE INITIALLY DEFERRED
-             );
-             CREATE TRIGGER fail_disk_alert AFTER INSERT ON site_health_alerts
-             WHEN NEW.code = 'disk_low'
-             BEGIN INSERT INTO commit_guard VALUES (1, 2); END;",
-        )
-        .unwrap();
+    // Defer the rejection until COMMIT, after the worker has verified the row.
+    db.run(|client| {
+        client
+            .batch_execute(
+                "CREATE FUNCTION reject_disk_alert() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'injected disk alert commit failure'; END $$;
+             CREATE CONSTRAINT TRIGGER fail_disk_alert AFTER INSERT ON site_health_alerts
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.code='disk_low')
+             EXECUTE FUNCTION reject_disk_alert();",
+            )
+            .unwrap();
+    });
     peer.write_all(
         &Frame::queued_health(200, Health::DiskLow, 7)
             .encode()
@@ -218,5 +235,5 @@ async fn sqlite_commit_failure_closes_connection_without_ack_and_lowers_readines
     assert!(!status.is_ready());
     assert!(status.http_ready);
     site.shutdown().await;
-    assert!(alerts(dir.path()).is_empty());
+    assert!(alerts(&db).is_empty());
 }

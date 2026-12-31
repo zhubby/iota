@@ -1,5 +1,9 @@
 //! Local site service contract tests.
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
+use common::TestDb;
 use iota_assistant::{FlowDraft, flow_digest};
 use iota_device::{
     ADAPTER_CONTRACT_VERSION, AdapterCapabilities, AdapterDescriptor, AdapterDisposition,
@@ -15,6 +19,10 @@ use std::{
     sync::{Arc, Barrier},
     thread,
 };
+
+fn open_site(db: &TestDb, site: &str) -> Result<SiteService, iota_site_service::ServiceError> {
+    SiteService::open_timescaledb(&db.url, site)
+}
 
 const MANIFEST: &[u8] = br#"{"revision":1,"points":{"power":{"type":"boolean","access":"rw"},"rpm":{"type":"number","unit":"rpm","min":0,"access":"r"}}}"#;
 const MANIFEST_TOPIC: &str = "iota/v1/lab/fan-01/manifest";
@@ -167,7 +175,8 @@ fn read_only_descriptor(kind: iota_device::AdapterKind, adapter_id: &str) -> Ada
 
 #[test]
 fn serial_and_linux_agent_frames_share_the_site_service_boundary() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     let mut gateway = SerialGatewayContract::new(
         read_only_descriptor(iota_device::AdapterKind::SerialGateway, "rs485"),
         "gw-01",
@@ -233,7 +242,8 @@ fn serial_and_linux_agent_frames_share_the_site_service_boundary() {
 
 #[test]
 fn interleaved_live_frames_preserve_sample_times_and_strict_replay() {
-    let mut service = SiteService::open_in_memory("lab").unwrap();
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").unwrap();
     let disk = |at, kind: &str, payload: &[u8]| iota_device::AdapterFrame {
         received_at_ms: at,
         topic: format!("iota/v1/lab/host-disk/{kind}"),
@@ -262,7 +272,8 @@ fn interleaved_live_frames_preserve_sample_times_and_strict_replay() {
 
 #[test]
 fn service_restores_projection_and_exposes_only_transport_claims() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     service
         .ingest(100, MANIFEST_TOPIC, MANIFEST)
         .expect("manifest");
@@ -311,7 +322,8 @@ fn service_restores_projection_and_exposes_only_transport_claims() {
 
 #[test]
 fn review_generates_cases_for_custom_points_and_keeps_alert_only_read_only() {
-    let service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let service = open_site(&db, "lab").expect("service");
     let settings = CoolingSettings {
         sensor: "thermo-a/temperature".into(),
         fan: "blower-b".into(),
@@ -351,7 +363,8 @@ fn review_generates_cases_for_custom_points_and_keeps_alert_only_read_only() {
 
 #[test]
 fn catalog_digest_drift_blocks_reviewed_publish() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     let draft = draft_json();
     let approval = approval_json();
     let original_catalog = catalog();
@@ -400,7 +413,8 @@ fn catalog_digest_drift_blocks_reviewed_publish() {
 
 #[test]
 fn manifest_revision_change_removes_previous_confirmation_from_live_catalog() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     service
         .ingest(100, MANIFEST_TOPIC, MANIFEST)
         .expect("manifest v1");
@@ -439,7 +453,8 @@ fn manifest_revision_change_removes_previous_confirmation_from_live_catalog() {
 
 #[test]
 fn service_atomically_commits_checkpoint_and_refreshes_projection() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     service
         .ingest(100, MANIFEST_TOPIC, MANIFEST)
         .expect("manifest");
@@ -490,7 +505,8 @@ fn service_atomically_commits_checkpoint_and_refreshes_projection() {
 
 #[test]
 fn dispatch_pending_persists_bounded_transport_outcomes() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     service
         .ingest(100, MANIFEST_TOPIC, MANIFEST)
         .expect("manifest");
@@ -590,7 +606,8 @@ fn dispatch_pending_persists_bounded_transport_outcomes() {
 
 #[test]
 fn service_records_and_publishes_approval_without_device_io() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     let draft = draft_json();
     let approval = approval_json();
     assert_eq!(
@@ -646,12 +663,11 @@ fn service_records_and_publishes_approval_without_device_io() {
 
 #[test]
 fn drafts_and_approvals_restore_after_service_reopen_and_replay_idempotently() {
-    let directory = tempfile::tempdir().expect("isolated SQLite directory");
-    let path = directory.path().join("site.sqlite");
+    let Some(db) = TestDb::new() else { return };
     let draft = draft_json();
     let approval = approval_json();
     {
-        let mut service = SiteService::open(&path, "lab").expect("open");
+        let mut service = open_site(&db, "lab").expect("open");
         service
             .save_draft(&draft, &catalog(), "operator-1", 1_000)
             .expect("save draft");
@@ -688,7 +704,7 @@ fn drafts_and_approvals_restore_after_service_reopen_and_replay_idempotently() {
             .expect("replay approval");
     }
     {
-        let service = SiteService::open(&path, "lab").expect("reopen");
+        let service = open_site(&db, "lab").expect("reopen");
         assert_eq!(
             service
                 .load_draft("draft-1", "operator-1")
@@ -705,7 +721,8 @@ fn drafts_and_approvals_restore_after_service_reopen_and_replay_idempotently() {
 
 #[test]
 fn service_rejects_modified_draft_before_storage_mutation() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     let draft = draft_json();
     let approval = approval_json();
     let changed = draft.replace("\"above\":35", "\"above\":36");
@@ -727,7 +744,8 @@ fn service_rejects_modified_draft_before_storage_mutation() {
 
 #[test]
 fn service_discards_owned_draft_without_device_io() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     service
         .save_draft(&draft_json(), &catalog(), "operator-1", 1_000)
         .expect("save");
@@ -765,7 +783,8 @@ fn service_discards_owned_draft_without_device_io() {
 
 #[test]
 fn approval_revocation_rejects_changed_immutable_payload() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     service
         .save_draft(&draft_json(), &catalog(), "operator-1", 1_000)
         .expect("save");
@@ -794,7 +813,8 @@ fn approval_revocation_rejects_changed_immutable_payload() {
 
 #[test]
 fn revoked_approval_cannot_publish() {
-    let mut service = SiteService::open_in_memory("lab").expect("service");
+    let Some(db) = TestDb::new() else { return };
+    let mut service = open_site(&db, "lab").expect("service");
     service
         .save_draft(&draft_json(), &catalog(), "operator-1", 1_000)
         .expect("save");
@@ -830,12 +850,11 @@ fn revoked_approval_cannot_publish() {
 
 #[test]
 fn discard_and_revoke_remain_conflicts_after_service_reopen() {
-    let directory = tempfile::tempdir().expect("isolated SQLite directory");
-    let path = directory.path().join("site.sqlite");
+    let Some(db) = TestDb::new() else { return };
     let draft = draft_json();
     let approval = approval_json();
     {
-        let mut service = SiteService::open(&path, "lab").expect("open");
+        let mut service = open_site(&db, "lab").expect("open");
         service
             .save_draft(&draft, &catalog(), "operator-1", 1_000)
             .expect("save");
@@ -860,7 +879,7 @@ fn discard_and_revoke_remain_conflicts_after_service_reopen() {
         ));
     }
     {
-        let mut service = SiteService::open(&path, "lab").expect("reopen");
+        let mut service = open_site(&db, "lab").expect("reopen");
         assert!(
             service
                 .load_draft("draft-1", "operator-1")
@@ -881,10 +900,10 @@ fn discard_and_revoke_remain_conflicts_after_service_reopen() {
 
     // Approval revocation remains durable and a replay cannot append a second
     // lifecycle row after the process is rebuilt.
-    let directory = tempfile::tempdir().expect("isolated SQLite directory");
-    let path = directory.path().join("site.sqlite");
+    drop(db);
+    let db2 = TestDb::new().expect("second isolated schema");
     {
-        let mut service = SiteService::open(&path, "lab").expect("open");
+        let mut service = open_site(&db2, "lab").expect("open");
         service
             .save_draft(&draft, &catalog(), "operator-1", 1_000)
             .expect("save");
@@ -903,7 +922,7 @@ fn discard_and_revoke_remain_conflicts_after_service_reopen() {
             .expect("revoke");
     }
     {
-        let mut service = SiteService::open(&path, "lab").expect("reopen");
+        let mut service = open_site(&db2, "lab").expect("reopen");
         assert!(matches!(
             service.revoke_approval(&approval, 2_200, "operator-1"),
             Err(iota_site_service::ServiceError::Storage(
@@ -924,12 +943,11 @@ fn discard_and_revoke_remain_conflicts_after_service_reopen() {
 
 #[test]
 fn approval_replay_with_changed_immutable_fields_is_a_conflict_after_restart() {
-    let directory = tempfile::tempdir().expect("isolated SQLite directory");
-    let path = directory.path().join("site.sqlite");
+    let Some(db) = TestDb::new() else { return };
     let draft = draft_json();
     let approval = approval_json();
     {
-        let mut service = SiteService::open(&path, "lab").expect("open");
+        let mut service = open_site(&db, "lab").expect("open");
         service
             .save_draft(&draft, &catalog(), "operator-1", 1_000)
             .expect("save");
@@ -948,7 +966,7 @@ fn approval_replay_with_changed_immutable_fields_is_a_conflict_after_restart() {
     changed["device_binding"] = serde_json::json!(["fan-01"]);
     let changed = serde_json::to_string(&changed).expect("changed approval");
     {
-        let mut service = SiteService::open(&path, "lab").expect("reopen");
+        let mut service = open_site(&db, "lab").expect("reopen");
         assert!(matches!(
             service.record_saved_approval(
                 "draft-1",
@@ -968,15 +986,14 @@ fn approval_replay_with_changed_immutable_fields_is_a_conflict_after_restart() {
 
 #[test]
 fn updating_a_persisted_draft_invalidates_the_previous_approval_after_restart() {
-    let directory = tempfile::tempdir().expect("isolated SQLite directory");
-    let path = directory.path().join("site.sqlite");
+    let Some(db) = TestDb::new() else { return };
     let original = draft_json();
     let approval = approval_json();
     let updated = original
         .replace("\"draft_revision\":1", "\"draft_revision\":2")
         .replace("\"above\":35", "\"above\":36");
     {
-        let mut service = SiteService::open(&path, "lab").expect("open");
+        let mut service = open_site(&db, "lab").expect("open");
         service
             .save_draft(&original, &catalog(), "operator-1", 1_000)
             .expect("save original");
@@ -995,7 +1012,7 @@ fn updating_a_persisted_draft_invalidates_the_previous_approval_after_restart() 
             .expect("save updated");
     }
     {
-        let mut service = SiteService::open(&path, "lab").expect("reopen");
+        let mut service = open_site(&db, "lab").expect("reopen");
         assert!(matches!(
             service.publish_saved_flow(&approval, &catalog(), 2_200, "policy-v1", "operator-1"),
             Err(iota_site_service::ServiceError::ApprovalValidation(_))
@@ -1007,13 +1024,12 @@ fn updating_a_persisted_draft_invalidates_the_previous_approval_after_restart() 
 
 #[test]
 fn repeated_publish_after_service_reopen_is_a_single_use_conflict() {
-    let directory = tempfile::tempdir().expect("isolated SQLite directory");
-    let path = directory.path().join("site.sqlite");
+    let Some(db) = TestDb::new() else { return };
     let draft = draft_json();
     let approval = approval_json();
     let first_release;
     {
-        let mut service = SiteService::open(&path, "lab").expect("open");
+        let mut service = open_site(&db, "lab").expect("open");
         service
             .save_draft(&draft, &catalog(), "operator-1", 1_000)
             .expect("save");
@@ -1033,7 +1049,7 @@ fn repeated_publish_after_service_reopen_is_a_single_use_conflict() {
         assert_eq!(service.list_approval_audit().expect("audit").len(), 2);
     }
     {
-        let mut service = SiteService::open(&path, "lab").expect("reopen");
+        let mut service = open_site(&db, "lab").expect("reopen");
         let active = service
             .active_flow("cooling")
             .expect("active")
@@ -1063,12 +1079,11 @@ fn repeated_publish_after_service_reopen_is_a_single_use_conflict() {
 
 #[test]
 fn concurrent_publishers_have_one_winner_and_one_consumed_conflict() {
-    let directory = tempfile::tempdir().expect("isolated SQLite directory");
-    let path = directory.path().join("site.sqlite");
+    let Some(db) = TestDb::new() else { return };
     let draft = draft_json();
     let approval = approval_json();
     {
-        let mut service = SiteService::open(&path, "lab").expect("seed open");
+        let mut service = open_site(&db, "lab").expect("seed open");
         service
             .save_draft(&draft, &catalog(), "operator-1", 1_000)
             .expect("save");
@@ -1084,8 +1099,8 @@ fn concurrent_publishers_have_one_winner_and_one_consumed_conflict() {
             .expect("approve");
     }
 
-    let left = SiteService::open(&path, "lab").expect("left open");
-    let right = SiteService::open(&path, "lab").expect("right open");
+    let left = open_site(&db, "lab").expect("left open");
+    let right = open_site(&db, "lab").expect("right open");
     let barrier = Arc::new(Barrier::new(3));
     let left_barrier = Arc::clone(&barrier);
     let right_barrier = Arc::clone(&barrier);
@@ -1133,7 +1148,7 @@ fn concurrent_publishers_have_one_winner_and_one_consumed_conflict() {
         )) if id == "approval-1"
     ));
 
-    let service = SiteService::open(&path, "lab").expect("reopen");
+    let service = open_site(&db, "lab").expect("reopen");
     let active = service
         .active_flow("cooling")
         .expect("active")
@@ -1153,12 +1168,11 @@ fn concurrent_publishers_have_one_winner_and_one_consumed_conflict() {
 
 #[test]
 fn linux_agent_alert_pages_survive_reopen_and_isolate_sites_in_one_store() {
+    let Some(db) = TestDb::new() else { return };
     use iota_storage::HealthAlertQuery;
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("alerts.sqlite");
-    let mut lab = SiteService::open(&path, "lab").unwrap();
-    let mut other = SiteService::open(&path, "other").unwrap();
+    let mut lab = open_site(&db, "lab").unwrap();
+    let mut other = open_site(&db, "other").unwrap();
     for time in [0, 1, 2, i64::MAX as u64] {
         lab.record_linux_agent_status("host-01", "disk_low", time)
             .unwrap();
@@ -1175,7 +1189,7 @@ fn linux_agent_alert_pages_survive_reopen_and_isolate_sites_in_one_store() {
     assert_eq!(first.items[1].occurred_at_ms, 2);
     assert!(first.items.iter().all(|a| a.site_id == "lab"));
     drop(lab);
-    let mut lab = SiteService::open(&path, "lab").unwrap();
+    let mut lab = open_site(&db, "lab").unwrap();
     // Insertions on the newer side of the cursor must not shift the next page.
     lab.record_linux_agent_status("host-01", "disk_low", 3)
         .unwrap();
@@ -1194,12 +1208,11 @@ fn linux_agent_alert_pages_survive_reopen_and_isolate_sites_in_one_store() {
 
 #[test]
 fn operation_history_is_site_bound_and_keeps_pending_attempts_after_restart() {
+    let Some(db) = TestDb::new() else { return };
     use iota_storage::OperationStart;
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("operations.sqlite");
-    let mut lab = SiteService::open(&path, "lab").unwrap();
-    let mut other = SiteService::open(&path, "other").unwrap();
+    let mut lab = open_site(&db, "lab").unwrap();
+    let mut other = open_site(&db, "other").unwrap();
     let mut start = OperationStart {
         actor_id: "before-rotation".into(),
         roles: Vec::new(),
@@ -1214,7 +1227,7 @@ fn operation_history_is_site_bound_and_keeps_pending_attempts_after_restart() {
     start.roles.push("editor".into());
     let pending = lab.begin_operation(&start).unwrap();
     drop(lab);
-    let mut lab = SiteService::open(&path, "lab").unwrap();
+    let mut lab = open_site(&db, "lab").unwrap();
     assert!(other.operations(None, None, 10).unwrap().items.is_empty());
     let page = lab.operations(None, None, 1).unwrap();
     let entry = &page.items[0];
@@ -1236,13 +1249,12 @@ fn operation_history_is_site_bound_and_keeps_pending_attempts_after_restart() {
 
 #[test]
 fn account_changes_are_site_bound_and_visible_to_open_connections() {
+    let Some(db) = TestDb::new() else { return };
     use iota_storage::AccountRecord;
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("accounts.sqlite");
-    let mut lab = SiteService::open(&path, "lab").unwrap();
-    let observer = SiteService::open(&path, "lab").unwrap();
-    let mut other = SiteService::open(&path, "other").unwrap();
+    let mut lab = open_site(&db, "lab").unwrap();
+    let observer = open_site(&db, "lab").unwrap();
+    let mut other = open_site(&db, "other").unwrap();
     let admin = AccountRecord {
         actor_id: "admin".into(),
         roles: vec!["admin".into()],
@@ -1281,7 +1293,7 @@ fn account_changes_are_site_bound_and_visible_to_open_connections() {
     assert!(observer.accounts().unwrap() == [admin, guest]);
     assert!(other.accounts().unwrap() == before);
     drop(lab);
-    let mut lab = SiteService::open(&path, "lab").unwrap();
+    let mut lab = open_site(&db, "lab").unwrap();
     assert!(lab.accounts().unwrap() == observer.accounts().unwrap());
     assert!(lab.persisted().unwrap().events.is_empty());
     assert!(lab.claim_commands(11, 1).unwrap().is_empty());

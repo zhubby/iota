@@ -41,7 +41,7 @@ fn recover(_options: Recovery) -> Result<()> {
 #[cfg(unix)]
 fn recover(options: Recovery) -> Result<()> {
     use iota_site_runtime::load_recovery_config;
-    use iota_site_service::SiteService;
+    use iota_site_service::AdminRecovery;
     use std::{
         fs::{self, OpenOptions},
         io::Write,
@@ -55,29 +55,11 @@ fn recover(options: Recovery) -> Result<()> {
     if !config.http.manage_accounts || !iota_http::valid_actor_id(&options.actor_id) {
         return Err("recovery requires http.manage_accounts and a valid administrator ID".into());
     }
-    let database = &config.site.database_path;
-    let metadata = fs::symlink_metadata(database)?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Err("recovery requires an existing regular site database".into());
-    }
-    let mut service = SiteService::open_for_recovery(database.canonicalize()?, &config.site.id)?;
-    let admin = service
-        .account(&options.actor_id)?
-        .filter(|account| account.enabled && account.roles.iter().any(|role| role == "admin"))
-        .ok_or("recovery requires an existing enabled administrator")?;
-    // Database sidecars are created and removed during a transaction.
-    let name = options
-        .output
-        .file_name()
-        .ok_or("invalid output path")?
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    if ["-wal", "-shm", "-journal"]
-        .iter()
-        .any(|s| name.ends_with(s))
-    {
-        return Err("cannot use a SQLite sidecar as the recovery output".into());
-    }
+    let recovery = AdminRecovery::prepare(
+        &config.site.timescaledb_config()?,
+        &config.site.id,
+        &options.actor_id,
+    )?;
     let token = iota_http::generate_token()?;
     let digest = iota_http::token_hash(&token)?;
     let mut output = OpenOptions::new()
@@ -95,7 +77,7 @@ fn recover(options: Recovery) -> Result<()> {
             .checked_mul(1000)
             .and_then(|ttl| now.checked_add(ttl))
             .ok_or("invalid token lifetime")?;
-        service.recover_admin(&admin.actor_id, admin.revision, digest, expires, now)?;
+        recovery.commit(digest, expires, now)?;
         Ok(())
     })();
     if result.is_err() {

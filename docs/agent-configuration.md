@@ -23,8 +23,8 @@ Agent 从固定的 `/proc` 文件、`/sys/class/thermal/thermal_zone*/temp` 和�
 
 ## P41 · MQTT 配置通道
 
-1. 先备份站点数据库和 Agent 私有目录。升级后新增的清单版本、配置版本与上一版保存在 `state.json`。旧格式可被新程序读取，旧程序可能无法读取扩展字段。回退前考虑未送达告警，禁止删除队列或覆盖较新的连接代次。
-2. 对照[站点配置](../examples/agent-configuration/site.toml)启用 `[linux_agent]` 下的 `transport = "mqtt"`、`remote_configuration = true`，核对站点、设备及 Agent 身份，普通 MQTT 列表排除该设备。示例使用在线管理账号。工作台继续按部署环境仅向受信网络开放。
+1. 先备份站点 TimescaleDB 和 Agent 私有目录。升级后新增的清单版本、配置版本与上一版保存在 `state.json`。旧格式可被新程序读取，旧程序可能无法读取扩展字段。回退前考虑未送达告警，禁止删除队列或覆盖较新的连接代次。
+2. 对照[站点配置](../examples/agent-configuration/site.toml)启用 `[linux_agent]` 下的 `transport = "mqtt"`、`remote_configuration = true`，核对站点、设备及 Agent 身份，普通 MQTT 列表排除该设备。示例使用在线管理账号，并从 `/run/secrets/timescaledb_url` 读取数据库 URL。部署时仅向站点进程提供该凭据。工作台继续按部署环境仅向受信网络开放。
 3. 使用支持精确主题授权的外部 Broker。对照[最小权限示例](../examples/agent-configuration/acl)授予站点发布 request、订阅 report 的权限，Agent 的权限相反。网络连接使用双向 TLS，明文只允许本机回环测试。生产 Broker 还应禁止在配置主题发布保留消息。MQTT 3.1.1 的在线转发可能清除 RETAIN 标志，客户端只能拒绝收到时仍带该标志的报文。
 4. 在原 MQTT Agent 启动参数中增加 `--remote-configuration`。首次使用命令行默认值建立版本 1。再次启动时，以该身份持久化的最新配置为准。停止传入该参数后按本机命令行配置运行，保留已保存策略。重新开启时会恢复它。站点和设备需校时。
 5. 在「采样配置」核对代次、配置版本、最近读回和当前三个参数。管理员可读回、立即采样、核对差异后下发或回滚。所有已登录用户可查看本站最近 25 项及结果。权限按服务端身份复核，旧单用户兼容模式无法发起配置。每次写请求独立记录 `agent.configure` 操作审计。
@@ -50,7 +50,10 @@ Agent 从固定的 `/proc` 文件、`/sys/class/thermal/thermal_zone*/temp` 和�
 
 ## 本地验证
 
+按[开发验证](../README.md#开发验证)配置可销毁的 TimescaleDB 测试库。未设置连接串时，依赖数据库的 Rust 测试会提前返回。
+
 ```sh
+: "${IOTA_TIMESCALE_TEST_URL:?请先配置独立的 TimescaleDB 测试库}"
 cargo test --locked -p iota-protocol --lib configuration
 cargo test --locked -p iota-linux-agent
 cargo test --locked -p iota-http -p iota-site-service --test configuration
@@ -59,4 +62,4 @@ npm --prefix web run check
 npm --prefix web test
 ```
 
-Linux 指标使用可控文件夹具覆盖。配置联调使用本地子进程、回环 MQTT Broker、临时 SQLite 和站点服务，复现实际派发、即时报告、重启恢复与回滚。测试不更改 Q8B、云端或真实 Broker ACL。现有 Q8B 直连部署的验证记录见[云端直连](q8b-cloud.md)。
+Linux 指标使用可控文件夹具覆盖。配置联调使用本地子进程、回环 MQTT Broker、隔离的 TimescaleDB schema 和站点服务，复现实际派发、即时报告、重启恢复与回滚。测试不更改 Q8B、云端或真实 Broker ACL。现有 Q8B 直连部署的验证记录见[云端直连](q8b-cloud.md)。

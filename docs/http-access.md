@@ -1,17 +1,29 @@
 # 站点身份、权限与操作审计
 
-IoTA 的 HTTP 服务支持一人一枚 Bearer 令牌。站点每次请求都校验身份、站点、角色及资源归属。工作台和直接 HTTP 调用遵守同一套规则。账号可由静态配置或站点数据库管理，当前不提供密码登录或 SSO。
+IoTA 的 HTTP 服务支持一人一枚 Bearer 令牌。站点每次请求都校验身份、站点、角色及资源归属。工作台和直接 HTTP 调用遵守同一套规则。站点只支持启用 TimescaleDB 扩展的 PostgreSQL。静态账号来自配置，在线管理的账号、会话、审计和业务状态保存在站点数据库中。当前不提供密码登录或 SSO。
+
+站点启动、审计导出和管理员恢复都要求在 `site.database_url`、`site.database_url_env` 和 `site.database_url_file` 中选一项。建议使用受限环境变量或凭据文件。三条路径都拒绝 `site.database_path`，数据库连接或结构检查失败时停止，不导入旧 SQLite 文件。
+
+[单令牌](../examples/site.toml)、[静态多用户](../examples/site-users.toml)和[在线管理](../examples/site-managed.toml)示例都设置了 `database_url_env = "IOTA_TIMESCALE_URL"`。运行示例前，通过受限环境变量 `IOTA_TIMESCALE_URL` 提供目标站点的数据库 URL，并按下文设置对应的 HTTP 令牌。
+
+当前[数据库适配器](../crates/iota-storage/src/timescaledb.rs)使用 `NoTls`。请将连接限制在本机或隔离的受信网络，跨不受信网络时使用经过认证的加密隧道。工作台的 HTTPS 和 Broker 的双向 TLS 不保护数据库链路。
+
+## 存活与就绪探针
+
+`GET /healthz` 检查进程存活。`GET /readyz` 还通过站点使用的 PostgreSQL 连接核对 `iota_schema` 版本。查询失败、连接断开或等待超过 2 秒时，就绪探针返回 503 和 `database_ready=false`。短时阻塞解除后可再次探测。若连接已断开，先排除数据库故障，再重启站点建立新连接。
+
+就绪探针也检查站点、HTTP、MQTT 及已启用的 Broker 和 Linux Agent。返回 200 仍需分别核对设备报告和告警积压。见[站点进程故障测试](../crates/iota/tests/linux_agent_process.rs)。
 
 ## 在线账号管理
 
-需要在线变更权限时，使用[在线管理示例](../examples/site-managed.toml)。默认关闭此功能。切换已有站点前备份数据库，核对站点 ID、持久化路径和现有身份归属，避免把旧草稿或审批交给同名的其他人。示例只监听本机，关闭 Broker、MQTT、Linux Agent 和在线流程执行。
+需要在线变更权限时，使用[在线管理示例](../examples/site-managed.toml)。默认关闭此功能。切换已有站点前备份 TimescaleDB，核对站点 ID、数据库 URL 来源和现有身份归属，避免把旧草稿或审批交给同名的其他人。示例只监听本机，关闭 Broker、MQTT、Linux Agent 和在线流程执行。
 
 1. 在 `[http]` 中显式设置 `manage_accounts = true`，首次启动时用 `[[http.users]]` 提供至少一名启用的 `admin`。示例中 alice 和 bob 分别为管理员，chen 为查看者。分别生成独立的高熵随机令牌，通过服务管理器注入 `IOTA_HTTP_ALICE_TOKEN`、`IOTA_HTTP_BOB_TOKEN`、`IOTA_HTTP_CHEN_TOKEN`。建议每枚使用 32 个随机字节的十六进制表示。
 2. 从仓库根目录运行 `cargo run --locked -q -p iota -- serve --config examples/site-managed.toml`。在 `http://127.0.0.1:8080/` 用站点 ID `lab` 和个人令牌登录。两位管理员分别核对「账号管理」列表，逐个为对方轮换引导令牌，每次先用新令牌验证登录。远程访问必须经过可信 TLS 入口，禁止代理缓存或记录授权头、请求和响应正文。
-3. 首次导入在一个事务中完成，停用身份也会保留，但不导入其凭据。**导入成功后，本站账号以 SQLite 为准。** 保留 `manage_accounts = true`，建议移除全部 `[[http.users]]` 和引导环境变量。保留列表时仍检查配置格式和管理员要求，重启不会重新读取引导令牌或覆盖在线变更。只移除环境变量不能撤销账号，需在工作台执行撤销。
+3. 首次导入在一个事务中完成，停用身份也会保留，但不导入其凭据。**导入成功后，本站账号以 TimescaleDB 为准。** 保留 `manage_accounts = true`，建议移除全部 `[[http.users]]` 和引导环境变量。保留列表时仍检查配置格式和管理员要求，重启不会重新读取引导令牌或覆盖在线变更。只移除环境变量不能撤销账号，需在工作台执行撤销。
 4. 此后由管理员在「账号管理」新建、停用、启用其他账号，修改角色，撤销或签发令牌。管理员不能管理本人，建议始终保留两个由不同人员掌握的可用管理员账号。身份永久占用，不提供删除或改名。工作台在「操作审计」显示操作者、当时角色、目标账号和结果。
 
-站点进程要求 SQLite 使用持久文件，拒绝临时库和内存库。没有引导列表时只允许打开已初始化的本站账号库。同一站点初始化后，关闭开关或改回单用户配置会阻止启动。保护数据库和备份，防止意外删除、改用空库或恢复旧备份使已撤销的凭据再次有效。恢复备份后应隔离访问，核对备份时间之后的角色与撤销记录，完成必要轮换再开放服务。
+站点进程要求连接到已初始化或可初始化的 TimescaleDB。没有引导列表时只允许打开已初始化的本站账号库。同一站点初始化后，关闭开关或改回单用户配置会阻止启动。保护数据库和备份，防止意外删除、改用空库或恢复旧备份使已撤销的凭据再次有效。恢复备份后应隔离访问，核对备份时间之后的角色与撤销记录，完成必要轮换再开放服务。
 
 ### 管理接口与并发
 
@@ -97,7 +109,7 @@ source_limit = 10
 
 例如，默认策略下同一 IP 第 10 次失败仍返回 401。后续来自该 IP 的受保护请求即使令牌正确也会收到 `429 rate_limited`。响应头 `Retry-After` 为向上取整的剩余秒数。受限请求不会验证令牌、追加失败次数、延长限流、创建操作记录或执行写入。工作台清除本页凭据，倒计时结束后需手动重新登录。遇到 429 时已登录会话可能仍有效，重新登录后请核对会话列表。读取限流状态或持久化失败计数出错时返回 `503 auth_unavailable`，请求不会进入业务处理。
 
-计数保存在本站 SQLite，重启后仍按原截止时间判断，新的 `source_limit` 作用于现有计数。调整窗口长度或告警阈值后，后续站点统计按新策略另起窗口，已有告警保留原阈值。请保持站点时钟准确。此功能覆盖在线管理的 HTTP 认证，不影响 MQTT 凭据或设备协议。
+计数保存在本站 PostgreSQL/TimescaleDB，重启后仍按原截止时间判断，新的 `source_limit` 作用于现有计数。调整窗口长度或告警阈值后，后续站点统计按新策略另起窗口，已有告警保留原阈值。请保持站点时钟准确。此功能覆盖在线管理的 HTTP 认证，不影响 MQTT 凭据或设备协议。
 
 ### 可信反向代理
 
@@ -155,7 +167,7 @@ max_attempts = 5
 
 - 正式使用 HTTPS。明文 HTTP 只允许显式回环 IP。禁止 URL 用户名、密码、查询参数和片段，不跟随跳转，不读取系统代理。路径中也不要放密钥。请求超时默认 5 秒，范围 1 至 30 整秒。
 - `token_env` 可省略。填写时必须指向进程环境中的独立 Bearer 令牌，不能复用本站已配置的 HTTP、MQTT 或 Broker 凭据变量。缺失、空值或含空白的令牌会阻止启动或使本次重载失败。保护配置文件写权限，获准修改通知配置的人员可以改变投递地址和凭据引用。
-- 同一站点窗口首次累计到告警阈值时，计数、历史及待发记录在同一 SQLite 事务提交。启用时不补发历史告警。后台向配置地址 POST JSON，包含 `event`（`iota.auth_alert.v1`）、`event_id`、`site_id`、`first_at_ms`、`triggered_at_ms`、`window_secs`、`alert_threshold` 和触发时的 `failures`。消息不含 IP、账号、原始请求头或登录凭据。
+- 同一站点窗口首次累计到告警阈值时，来源计数、窗口历史、`auth_failure` 事件和已启用的待发通知在同一 PostgreSQL 事务提交。同一窗口后续失败更新次数和时间，保留首次处置期限，不重复入队。启用时不补发历史告警。后台向配置地址 POST JSON，包含 `event`（`iota.auth_alert.v1`）、`event_id`、`site_id`、`first_at_ms`、`triggered_at_ms`、`window_secs`、`alert_threshold` 和触发时的 `failures`。消息不含 IP、账号、原始请求头或登录凭据。
 - 接收方按 `Idempotency-Key` 去重，其值等于 `event_id`。2xx 确认后移除待发记录。超时、断线或其他响应按失败处理。响应丢失时可能重复送达。
 - `max_attempts` 为每轮最多领取次数，含首次，默认 5，允许 1 至 100 的整数。失败后从尝试开始时间算起，按 5 秒、10 秒、20 秒依次翻倍退避，最多 1 小时。每次领取持有 60 秒租约。非末次租约到期可以重领，末次失败或未结算到期进入[通知死信](#通知死信与手动重试)。
 - 上限按领取时的策略判断。热更新不改变在途租约的末次标记。降低上限至已尝试次数或以下时，仍允许下一次到期领取，作为本轮最后一次尝试。提高上限不会自动释放已有死信。
@@ -194,9 +206,9 @@ notify = false
 
 仅适用于 Unix 上通过 `iota serve --config FILE` 启动且 `manage_accounts = true` 的站点。将完整的新配置写入同目录临时文件，检查文件权限后原子替换原路径，再向已核对的站点进程发送 `kill -HUP "$IOTA_PID"`。静态模式和无配置文件的进程不注册此重载信号。站点没有远程策略写接口。
 
-可更新 `http.token_ttl_secs`、`http.session_ttl_secs`、`http.trusted_proxies`、`[http.security]`、`[http.escalation]`、`[http.audit_archive]` 和 `[http.auth_notification]`。文件仍叠加原进程的 `IOTA_CONFIG_*` 覆盖，外部终端新设置的环境变量不会进入运行中的进程。站点、数据库、监听、账号引导列表、设备及其他有效配置改变时，整次重载会被拒绝。解析、策略校验或通知凭据准备失败同样保留上一版，日志只报告重载结果和版本。修正后可再次发送信号。
+可更新 `http.token_ttl_secs`、`http.session_ttl_secs`、`http.trusted_proxies`、`[http.security]`、`[http.escalation]`、`[http.auth_notification]` 和 `[http.audit_archive]`。文件仍叠加原进程的 `IOTA_CONFIG_*` 覆盖，外部终端新设置的环境变量不会进入运行中的进程。站点、数据库、监听、账号引导列表、设备及其他有效配置改变时，整次重载会被拒绝。解析、策略校验或通知凭据准备失败同样保留上一版，日志只报告重载结果和版本。修正后可再次发送信号。
 
-成功时整版切换。每个请求沿用认证时的快照，已开始的归档和投递可完成。新期限用于后续签发，不改现有令牌、会话和来源窗口到期时间。代理信任变更会改变后续请求使用的来源键，旧计数仍按原截止时间生效。停用自动归档不会主动删除已有文件。
+成功时整版切换。每个请求沿用认证时的快照，已开始的通知投递可完成。新期限用于后续签发，不改现有令牌、会话和来源窗口到期时间。代理信任变更会改变后续请求使用的来源键，旧计数仍按原截止时间生效。归档任务完成在途操作后按新策略检查执行时间。关闭自动归档会保留已有文件。归档沿用进程启动时解析的数据库 URL，变更连接目标或凭据文件内容后需重启站点。
 
 在「会话安全」刷新或读取 `GET /auth/alerts` 核对 `runtime`。站点进程的 `revision` 从 1 起，每次重载成功递增，重启回到 1。`trusted_proxy_count` 是规则条数，`notifications_enabled` 表示已配置认证通知，升级通知开关另查 `/security/status` 的 `escalation.notify`。`archive` 为 null 或含 `interval_secs`、`keep_last`、`max_age_days` 的对象。该摘要不返回网段、目录、Webhook 地址和密钥，也不代表归档或通知已成功完成。实际结果用归档校验、站点日志与接收方回执核对。
 
@@ -204,7 +216,7 @@ notify = false
 
 在线管理站点在「会话安全」展示通知队列、自动归档结果、安全事件和策略变更审计。前台约每 15 秒更新，翻页查看历史时保留当前页。以下接口统一加前缀 `/api/v1/sites/{site_id}`。读取要求 `audit_read`，处置同时要求 `alert_handle`，可使用管理员或同时拥有 `auditor` 和 `operator` 的账号。静态账号和共享令牌均不能访问。所有时间均为 Unix 毫秒。
 
-`GET /security/status` 从同一个数据库快照读取本站状态。以下示例中，一条通知正在投递，一条等待重试，一条因目标变更暂停，还有一条已转为死信。
+`GET /security/status` 读取本站的通知、归档和升级状态。以下示例中，一条通知正在投递，一条等待重试，一条因目标变更暂停，还有一条已转为死信。
 
 ```json
 {
@@ -214,8 +226,8 @@ notify = false
     "next_due_at_ms": 1798497125000, "max_attempts": 5
   },
   "archive": {
-    "last_success_at_ms": 1798410600000, "last_failure_at_ms": 1798497060000,
-    "consecutive_failures": 2
+    "last_success_at_ms": 1798497000000, "last_failure_at_ms": 1798496940000,
+    "consecutive_failures": 0
   },
   "escalation": {
     "high_ack_secs": 300, "warning_ack_secs": 900, "resolution_secs": 3600, "notify": false
@@ -225,8 +237,8 @@ notify = false
 
 - `total` 为认证和安全事件升级两类未完成通知的总数，等于 `due`、`in_flight`、`waiting`、`paused`、`dead_letters` 五项之和。前三项只统计当前目标，依次表示可以领取、投递中或待结算、等待重试。末次租约到期后，在后台回收前仍属待结算，不计入可领取、重试或下次到期时间。关闭通知或更换目标使原目标的普通条目计入暂停。死信始终单列。已在途的请求可以完成。
 - `retried` 横跨上述分组，统计需重试或重试中的条目。首次投递中的条目、待回收的末次租约和死信不计入。`oldest_at_ms` 和 `max_attempts` 包含暂停项和死信，后者是单条通知跨轮次累计领取次数的最大值。每轮配置上限见策略审计。`next_due_at_ms` 只看当前目标非死信的最早领取或租约到期时间。无相应记录时，时间为 null，数量为 0。
-- 自动归档失败时在站内产生告警，后台 60 秒后重试。连续失败合并为一条事件，每次失败更新次数和时间。新快照通过回读校验并完成保留处理后清零连续失败数，保留最近失败时间，标记本轮故障已恢复。未到期检查、停用、重启和人工结案均不会清零。手工导出独立于后台状态。
-- 归档和认证通知故障先在站内记录，达到人工处置期限后按升级策略决定是否通知。SQLite 同时不可写时，归档结果可能无法持久化，站点记录脱敏日志。值班时还需检查主机日志、目录权限、锁和可用空间。
+- `archive` 记录最近一次自动归档成功时间、失败时间和连续失败次数。没有记录时两个时间都为 null，次数为 0。失败后站点记录 `archive_failure` 事件，60 秒后重试。成功生成快照并完成保留清理后，连续失败次数归零，保留上次失败时间和人工处置记录。未到期的检查与手工导出都不会标记恢复。
+- 归档和认证通知故障先在站内记录，达到人工处置期限后按升级策略决定是否通知。PostgreSQL/TimescaleDB 同时不可写时，归档结果可能无法持久化，站点记录脱敏日志。值班时还需检查主机日志、目录权限、锁和可用空间。
 
 ### 通知死信与手动重试
 
@@ -269,8 +281,8 @@ notify = false
 
 `GET /security/policy-audit?limit=25` 返回 `items` 和 `next_before_id`。按审计 `id` 降序跨重启查询，`revision` 只表示本进程决定后的生效版本。启动接受策略时记录 `startup`，Unix 热更新记录 `sighup`。来源标识无法识别发送信号的自然人，操作人归属需结合主机审计核对。启动记录表示策略已通过初始化，站点就绪状态另查 `/readyz`。
 
-- `outcome=applied` 时，`before` 为本站上一次接受的摘要，首次为 null，`after` 为新摘要，`reason` 为 null。首次载入和配置未变化时 `changed_fields` 为空。摘要包含 `window_secs`、`alert_threshold`、`source_limit`、`token_ttl_secs`、`session_ttl_secs`、`trusted_proxy_count`、`notifications_enabled`、`notification_timeout_secs`、`notification_authenticated`、`archive_interval_secs`、`archive_keep_last` 和 `archive_max_age_days`。新版摘要另含 `high_ack_secs`、`warning_ack_secs`、`resolution_secs` 和 `escalation_notify`。启用通知时还包含每轮投递上限 `notification_max_attempts`，旧版摘要和关闭通知时省略此字段。其余未启用的可选数值为 null。
-- 代理列表、通知目标、通知凭据变量名和归档目录只显示变更字段名 `trusted_proxies`、`notification_url`、`notification_token_env`、`archive_directory`。比较摘要仅保留在本机数据库。令牌值不参与比较，不能据此证明凭据轮换。
+- `outcome=applied` 时，`before` 为本站上一次接受的摘要，首次为 null，`after` 为新摘要，`reason` 为 null。首次载入和配置未变化时 `changed_fields` 为空。摘要包含 `window_secs`、`alert_threshold`、`source_limit`、`token_ttl_secs`、`session_ttl_secs`、`trusted_proxy_count`、`notifications_enabled`、`notification_timeout_secs` 和 `notification_authenticated`。`archive_interval_secs`、`archive_keep_last` 和 `archive_max_age_days` 记录自动归档策略，关闭时为 null。新版摘要另含 `high_ack_secs`、`warning_ack_secs`、`resolution_secs` 和 `escalation_notify`。启用通知时还包含每轮投递上限 `notification_max_attempts`，旧版摘要和关闭通知时省略此字段。其余未启用的可选数值为 null。
+- 代理列表、通知目标、通知凭据变量名和归档目录只显示变更字段名 `trusted_proxies`、`notification_url`、`notification_token_env`、`archive_directory`。比较摘要仅保留在站点数据库。令牌值不参与比较，不能据此证明凭据轮换。
 - `outcome=rejected` 时保留上次有效摘要，`after` 为 null，`changed_fields` 为空。拒绝原因只区分 `invalid_config`（读取、解析或校验失败）、`restart_required`（涉及不可热更新的设置）、`preparation_failed`（如通知凭据不可用）。拒绝记录与对应事件一起提交。加载失败的原文不会进入审计。
 - 写入策略审计是发布新策略的前提。审计不可写时拒绝在线管理启动或保留当前版本，并记录本机错误日志。初始化前的配置错误和数据库写入失败无法产生本站审计记录。
 
@@ -280,7 +292,8 @@ notify = false
 
 | 来源 | 初始级别 | 默认确认期限 | 到期仍未确认 |
 |---|---|---|---|
-| 认证失败达到阈值、自动归档失败 | 高危 `high` | 达阈或首次失败后 5 分钟 | 紧急 `critical` |
+| 认证失败达到阈值 | 高危 `high` | 达阈后 5 分钟 | 紧急 `critical` |
+| 自动归档失败 | 高危 `high` | 首次失败后 5 分钟 | 紧急 `critical` |
 | 通知投递失败、策略重载被拒绝 | 警告 `warning` | 首次失败或拒绝后 15 分钟 | 高危 `high` |
 | 普通认证通知进入死信队列 | 立即升为紧急 `critical` | 沿用原投递故障的确认期限 | 保持紧急，另记超时 |
 
@@ -438,14 +451,14 @@ notify = false
 
 仍有其他有效管理员时，优先请其在「账号管理」为目标账号重新签发。若所有管理员都无法登录，由有权读写本站数据库的 Unix 本机运维人员执行恢复。没有远程恢复接口。只可为**已存在且启用的管理员**换发个人令牌，无法新建账号、提权或解除停用。
 
-1. 核对站点、备份、文件权限和系统时间。恢复配置必须显式包含 `site.id`、`site.database_path` 和 `http.manage_accounts = true`。命令忽略 `IOTA_CONFIG_*` 环境覆盖，按文件中的期限签发。相对路径以命令的工作目录为准，建议使用绝对路径。数据库必须是已升级到当前版本的现有普通文件，恢复命令不会创建或迁移数据库。
+1. 核对站点、TimescaleDB 备份、文件权限和系统时间。配置文件必须显式指定 `site.id`、唯一的数据库 URL 来源以及 `http.manage_accounts = true`。命令忽略 `IOTA_CONFIG_*` 覆盖，仍会读取配置指定的 URL 环境变量或文件，按配置中的期限签发令牌。请确认这些值指向目标站点。恢复只校验现有 TimescaleDB 的扩展、schema 版本、对象和 hypertable 时间列，不初始化、迁移或修复数据库，也不重放设备事件。
 2. 选用仅运维人员可访问的目录和不存在的输出文件。以下命令以已安装的 `iota` 和管理员 alice 为例。
 
 ```sh
 iota recover-admin --config /etc/iota/site.toml --actor-id alice --output /run/iota-private/alice.token
 ```
 
-3. 命令以 0600 权限独占新建文件，标准输出和错误流不显示令牌。账号修订、期限和 `account.recover` 审计结果在同一事务提交。失败时回滚并尝试清理新文件。进程异常中断时先核对文件与审计，不要仅凭文件存在判定成功。
+3. 命令以 0600 权限独占新建文件，标准输出和错误流不显示令牌。提交时重新核对管理员角色、启用状态和修订号，发生并发变更则拒绝恢复。账号修订、期限和 `account.recover` 审计结果在同一事务提交。失败时回滚并尝试清理新文件。进程异常中断时先核对文件与审计，不要仅凭文件存在判定成功。
 4. 安全交付新令牌，登录后核对「操作审计」中 `@local-recovery` 的记录、目标账号与时间，并按站点的秘密管理流程清理交付文件。旧令牌与关联会话立即失效。恢复后请核对其他管理员的可用性。限制数据库、备份和恢复目录的系统权限，保留本机运维人员的访问记录。
 
 ## 静态个人账号
@@ -453,7 +466,7 @@ iota recover-admin --config /etc/iota/site.toml --actor-id alice --output /run/i
 [多用户示例](../examples/site-users.toml)只监听本机，关闭 Broker、MQTT、Linux Agent 和已发布流程的在线运行。示例启用 alice、bob、chen，分别负责告警处理、处理兼审计、独立审计。dana 和 eli 默认停用。
 
 1. 给每个启用的账号独立生成高熵随机令牌，建议将 32 个随机字节编码为十六进制。通过受限的凭据管理渠道分发。令牌仅允许非空、可见的 ASCII 字符，排除空白和逗号。请勿复用共享令牌或将同一身份重新分配给其他人。
-2. 通过服务管理器把令牌注入站点进程的环境变量。示例需要 `IOTA_HTTP_ALICE_TOKEN`、`IOTA_HTTP_BOB_TOKEN`、`IOTA_HTTP_CHEN_TOKEN`。配置只保存变量名。保护进程环境、数据库目录和备份。受管 Mosquitto 的配置检查、启动和信号子进程会排除配置中列出的 HTTP 令牌变量及默认共享变量。
+2. 通过服务管理器把令牌注入站点进程的环境变量。示例需要 `IOTA_HTTP_ALICE_TOKEN`、`IOTA_HTTP_BOB_TOKEN`、`IOTA_HTTP_CHEN_TOKEN`。配置只保存变量名。保护进程环境、数据库和备份。受管 Mosquitto 的配置检查、启动和信号子进程会排除配置中的 HTTP 令牌变量、默认共享变量、`site.database_url_env` 指定的变量、`IOTA_TIMESCALE_URL` 和数据库 URL 配置覆盖变量。
 3. 在仓库根目录运行 `cargo run --locked -q -p iota -- serve --config examples/site-users.toml`。用浏览器打开 `http://127.0.0.1:8080/`，输入站点 ID `lab` 和个人令牌，核对右上角的账号和角色。远程访问应由可信的 TLS 入口保护，避免把明文 HTTP 暴露到网络。代理应关闭 Authorization 头和请求体日志。
 4. 停用时设置 `enabled = false` 并移除对应凭据。轮换时替换环境变量的值。**账号、角色和令牌变更都在重启站点后生效**。用新令牌回读身份，再验证旧令牌或停用账号返回 401。工作台断开连接会清除页面中的会话和交接信息，令牌本身仍由站点配置管理。
 
@@ -558,15 +571,16 @@ enabled = true
 
 ## 审计归档
 
-运维人员可在 Unix 主机只读导出本站操作审计、认证失败统计、策略审计、排班与交接历史、安全事件处置和通知死信重试记录。配置文件须显式指定 `site.id` 和 `site.database_path`。命令忽略 `IOTA_CONFIG_*` 覆盖，所有相对路径以工作目录为准。先核对实际站点和库路径，选用受限目录和不存在的新文件。命令不会建库、迁移或删除原始记录。
+在 Unix 主机用 `iota archive-audit` 从现有 TimescaleDB 导出本站的操作审计、认证失败统计、策略审计、排班与交接历史、安全事件处置和通知死信重试记录。配置文件必须显式指定 `site.id` 和唯一的数据库 URL 来源。命令忽略 `IOTA_CONFIG_*` 覆盖，仍会解析配置指定的 URL 环境变量或文件。旧 SQLite 文件不能作为输入。已导出的 JSONL 版本 1 至 6 仍可用 `iota verify-audit` 离线校验，无需数据库或站点配置。
 
 ```sh
 iota archive-audit --config /etc/iota/site.toml --output /var/lib/iota-private/lab-001.audit.jsonl
 iota verify-audit --input /var/lib/iota-private/lab-001.audit.jsonl
 ```
 
-- 导出使用一次 SQLite 只读事务。文件权限为 0600，拒绝已有文件、链接和 SQLite 日志文件名。归档覆盖该快照中本站所有操作及其已提交结果，包括 `status_code` 为 null 的未决操作，还包括所有保留的认证失败窗口，含未达到告警阈值的窗口。正在累计的窗口与未决操作在下一次归档中可能更新。
-- JSONL 格式 `iota.audit`。仅含原有审计与认证窗口证据时手工导出版本 1，自动归档版本 2。首行 `header` 包含站点、数据库版本和导出时间。随后依次写入按编号升序的 `operation` 和按开始时间升序的 `auth_window`。最后一行 `summary` 包含 `operations`、`auth_windows` 计数和此前全部行的 SHA-256 校验值。单行最多 1 MiB。导出不包含令牌、凭据摘要、会话表、请求正文或业务表。完整业务恢复仍需站点数据库备份。
+- 手工与自动归档都使用独立的 PostgreSQL 连接，在同一个 `REPEATABLE READ READ ONLY` 事务内校验现有扩展、schema 和 hypertable，按站点分批读取记录。空库、结构不兼容或本站没有账号及审计证据时导出失败，不建表或迁移。请选用受信目录中的新路径。输出文件权限为 0600，拒绝覆盖已有文件或链接。
+- 快照覆盖本站所有操作及其已提交结果，包括 `status_code` 为 null 的未决操作，还包括所有保留的认证失败窗口，含未达到告警阈值的窗口。正在累计的窗口与未决操作在下一次归档中可能更新。
+- JSONL 格式 `iota.audit`。仅含原有审计与认证窗口证据时手工导出版本 1，自动归档版本 2。首行 `header` 包含站点、数据库版本和导出时间。新快照的 `schema_version` 为 TimescaleDB 站点表结构版本 1，`version` 为独立的 JSONL 格式版本。随后依次写入按编号升序的 `operation` 和按开始时间升序的 `auth_window`。最后一行 `summary` 包含 `operations`、`auth_windows` 计数和此前全部行的 SHA-256 校验值。单行最多 1 MiB。导出不包含令牌、凭据摘要、会话表、请求正文或业务表。完整业务恢复仍需站点数据库备份。
 - 本站没有排班记录，已有策略审计、分派、处置、超时升级或认证异常以外的安全事件时导出版本 5。认证窗口后按编号写入 `policy_audit` 和 `incident`。事件的 `escalation` 包含建立时间、级别、确认与结案期限、结案时长和两次超时记录。每个事件后依次写入按阶段排序的 `escalation_event`、按编号升序的 `dead_letter`、各自按修订号升序的 `incident_assignment` 和 `incident_action`。
 - `escalation_event` 保存截止时间、当时级别及成功投递的领取时间 `delivered_at_ms`，尚未确认送达时为 null。升级死信附带 `escalation_stage`。死信内的 `retry` 为 null 或含 `actor_id`、`request_id`、`recorded_at_ms` 的回执。末行增加 `policy_audits`、`incidents`、`escalation_events`、`dead_letters`、`notification_retries`、`incident_assignments` 和 `incident_actions` 计数。保留脱敏策略摘要、分派人员、恢复时间和人工处理说明，排除配置比较摘要和通知目标。后续变更在新快照中体现。
 - 本站有排班历史时导出版本 6，即使当前已停用排班。策略审计后、事件前按版本升序写入 `duty_schedule`，末行增加 `duty_schedules` 计数。`incident_assignment` 增加交接原因，有原责任人时记录 `previous_assignee_id`，自动分派还记录排班版本和班次起点。校验器兼容版本 1 至 6，版本 6 还核对前后责任人与排班依据。个人收件箱及已读时间不导出，标记已读的 HTTP 操作审计仍保留。
@@ -574,7 +588,7 @@ iota verify-audit --input /var/lib/iota-private/lab-001.audit.jsonl
 
 ### 自动归档与保留策略
 
-在 Unix 在线管理站点中加入以下表即可启用。省略整张表时关闭。建议使用站点服务账号专属目录，确保上级目录受控，目录本身不能是符号链接，组或其他用户不能有写权限。相对路径按进程工作目录解析。缺失目录按 0700 创建，文件按 0600 创建。
+自动归档默认关闭。Unix 站点启用 `http.manage_accounts = true` 后，可在[在线管理配置](../examples/site-managed.toml)加入以下设置，并用 SIGHUP 重载。请为不同数据库分配独立目录，避免同名站点共用保留记录。
 
 ```toml
 [http.audit_archive]
@@ -584,19 +598,38 @@ keep_last = 7
 max_age_days = 30
 ```
 
-- `interval_secs` 默认 86400，允许 1 至 31536000 整秒。启用时立即检查，若已有近期可校验的本站自动快照，等待当前间隔的剩余时间。目录锁忙、数据库不可读或导出失败记入日志，后台 60 秒后重试。
+- `directory` 必填。进程可按 0700 权限创建目录。已有目录须为真实目录，组和其他用户不可写。归档任务在站点服务锁外独立执行，使用目录锁协调并发导出。
+- `interval_secs` 默认为 86400 秒，范围 1 至 31536000。启动或策略重载后，按当前目录中本站最近一次校验通过的自动快照计算剩余等待时间。没有有效快照或已经到期时立即尝试。
 - 新快照完整写入、发布并通过回读校验后才轮换。按时间从新到旧保留最多 `keep_last` 份（默认 7，范围 1 至 1000），达到 `max_age_days` 个 24 小时的旧副本也会清理（默认 30，范围 1 至 3650）。两项上限在成功轮换时执行，始终保留刚校验的新快照。修改保留上限会在下次成功生成新快照时执行。
 - 新自动快照使用 `iota.audit` 版本 2、5 或 6，轮换兼容已有版本 3 和 4，头部含 `automatic=true`，文件名包含站点摘要和时间戳。可用同一 `verify-audit` 命令校验。清理只处理文件名、站点、时间戳、自动标记和完整性均符合的普通单链接文件。跳过手工文件、其他站点、未来时间、损坏文件和软硬链接。切换目录后旧目录由运维人员管理。
 - 保留策略仅适用于自动快照。源库的操作审计、策略审计、安全事件、排班与交接记录、个人通知、处置记录、升级通知证据、认证历史、通知队列、死信和重试历史不会因轮换被清理。请监控数据库和归档目录的可用空间。
 
 ## 数据库升级与验收
 
-**升级前先备份站点数据库并验证可恢复性。** 首次打开旧库自动迁移到 SQLite schema 17。版本 16 的分派保留原修订、操作人、请求号与时间，标为人工操作并补建交接索引，不为旧分派补发个人通知。初始排班关闭，启用后仍保留人工分派和解除。迁移失败整体回滚。
+**升级前先备份站点数据库并验证可恢复性。** 使用 PostgreSQL/TimescaleDB 的备份工具，在禁止外发命令的隔离环境中验证恢复结果。IoTA 的审计导出只保留站内审计证据，`recover-admin` 只换发管理员令牌。两者均不提供整库恢复。站点启动可以初始化空库，归档与管理员恢复命令只接受已初始化且兼容的数据库。
 
-版本 15 升级会在同一事务中重建通知队列及关联表，保留原目标、租约、死信和重试回执。已有事件保留原期限，结案时长沿用 3600 秒。旧认证事件按原确认截止时间减 300 秒估算建立时刻，最早取窗口起点。初始无人分派，不补发历史升级。
+[归档测试](../crates/iota/tests/audit_archive.rs)、[管理员恢复测试](../crates/iota/tests/admin_recovery.rs)、[归档故障事务测试](../crates/iota-storage/tests/postgres_archive.rs)和[自动归档进程测试](../crates/iota/tests/security_process.rs)使用独立的 TimescaleDB 测试环境，覆盖跨站隔离、只读快照、轮换、修订冲突、故障回滚，以及热重载和重启后的故障状态。运行方式见 [README](../README.md#开发验证)。
 
-版本 14 升级时保留原投递目标、累计次数、领取状态和期限，旧租约不会被推断为末次，下一次领取按生效上限判断。历史事件按原始时间和处置记录补算分级与期限。历史认证事件若没有保留通知触发时间，按窗口最后一次失败时间估算。迁移不补造死信、重试或人工操作。
+以下测试在本机运行，涉及持久化的用例使用独立的 TimescaleDB schema，不连接真实设备。
 
-版本 13 升级时保留队列目标、尝试次数和领取期限。旧版无法区分租约和退避，到期前显示为等待，不会提早投递。历史上已达阈值的认证窗口按原计数建立待确认事件，不补发通知，不推断历史投递失败、归档结果或处置记录。版本 12 升级时创建空的通知队列 `http_auth_notifications`，不会重发已有告警。版本 11 的 `http_auth_windows` 迁移至 `http_auth_history`，按旧阈值保留已有统计，未知来源归入 `other_failures`。旧记录不会触发新的来源限流。新表 `http_auth_limits` 保存来源计数和截止时间。从版本 10 升级时，旧摘要在首次在线管理启动时按配置补一次截止时间，补期前拒绝登录。已撤销和停用的凭据不会重新生效。`account_revisions` 按站点和账号追加角色、启用状态、令牌摘要与修订号。在线变更同时记录操作人和站点时间。历史 SHA-256 摘要用于阻止复用，授权只认最新版本。`operation_audit` 和 `operation_results` 只允许追加，每次请求最多写一份结果。旧业务历史保留，迁移不会补造个人操作记录。只支持旧版本的程序无法打开升级后的库，回退需使用升级前的备份。数据库文件及备份仍需系统权限保护。
+- [账号存储](../crates/iota-storage/tests/postgres/accounts.rs)、[在线账号接口](../crates/iota-http/tests/accounts.rs)、[权限矩阵](../crates/iota-http/tests/users.rs)和[启动检查](../crates/iota-site-runtime/tests/http_users.rs)覆盖账号引导、令牌轮换、重启和撤权。
+- [安全策略](../crates/iota-storage/tests/postgres/security.rs)、[可信代理](../crates/iota-http/src/proxy.rs)、[通知队列](../crates/iota-storage/tests/postgres/security_ops.rs)、[通知投递](../crates/iota-site-runtime/tests/notifications.rs)和[死信重试](../crates/iota-storage/tests/postgres/dead_letters.rs)覆盖来源限制、策略变更、失败重试及并发领取。
+- [升级策略与截止时间](../crates/iota-storage/tests/incident_escalation.rs)、[排班与交接](../crates/iota-storage/tests/incident_duty.rs)和[安全事件接口](../crates/iota-http/tests/security_ops.rs)覆盖超时升级、自动分派、跨连接并发发布排班和首次已读回执。
+- [工作流接口](../crates/iota-http/tests/router.rs)、[操作审计](../crates/iota-storage/tests/postgres/operations.rs)和[告警审计](../crates/iota-storage/tests/postgres/alert_audit.rs)覆盖人员权限、审计回读及事务失败。
 
-[版本 16 交接迁移与回滚测试](../crates/iota-storage/tests/sqlite/rotation.rs)、[版本 15 迁移与回滚测试](../crates/iota-storage/tests/sqlite/escalation.rs)、[升级策略和时限测试](../crates/iota-storage/tests/incident_escalation.rs)、[排班、分派和时效统计测试](../crates/iota-storage/tests/incident_duty.rs)、[死信与并发重试测试](../crates/iota-storage/tests/sqlite/dead_letters.rs)、[安全监控与事件处置契约](../crates/iota-http/tests/security_ops.rs)、[队列与审计存储测试](../crates/iota-storage/tests/sqlite/security_ops.rs)、[站点进程热更新联测](../crates/iota/tests/security_process.rs)、[可信代理测试](../crates/iota-http/src/proxy.rs)、[通知投递测试](../crates/iota-site-runtime/tests/notifications.rs)、[安全策略与迁移测试](../crates/iota-storage/tests/sqlite/security.rs)、[归档进程测试](../crates/iota/tests/audit_archive.rs)、[本地恢复进程测试](../crates/iota/tests/admin_recovery.rs)、[在线账号 HTTP 契约](../crates/iota-http/tests/accounts.rs)、[账号存储测试](../crates/iota-storage/tests/sqlite/accounts.rs)、[运行时测试](../crates/iota-site-runtime/tests/http_users.rs)、[权限矩阵](../crates/iota-http/tests/users.rs)、[工作流契约](../crates/iota-http/tests/router.rs)、[存储测试](../crates/iota-storage/tests/sqlite/operations.rs)和[浏览器回归](../crates/iota-http/tests/agent_workbench.py)覆盖个人登录、角色边界、多人交接、重启撤权、审计回读和写入失败。联合测试使用临时数据库、模拟点位和本机进程，未接入真实设备。
+### 工作台浏览器回归
+
+使用独立、可销毁的测试库，在 `public` 中预先启用 TimescaleDB 扩展。测试账号需要能创建和清理 schema。通过受限环境变量 `IOTA_TIMESCALE_TEST_URL` 提供测试库 URL，禁止使用生产连接。缺少该变量时，依赖数据库的 Rust 测试会提前返回，Python 脚本会报错。
+
+安装本机 Chrome 并激活 Python 虚拟环境后，从工作区根目录执行以下命令。脚本通过 Playwright 启动无头 Chrome，使用独立的临时站点和本机回环端口。
+
+```sh
+: "${IOTA_TIMESCALE_TEST_URL:?请先配置独立的 TimescaleDB 测试库}"
+python3 -m pip install playwright 'psycopg[binary]'
+cargo build --locked -p iota -p iota-linux-agent
+python3 -B crates/iota-http/tests/agent_workbench.py
+python3 -B crates/iota-http/tests/monitoring_workbench.py
+python3 -B crates/iota-http/tests/studio_workbench.py
+```
+
+[站点工作台](../crates/iota-http/tests/agent_workbench.py)检查身份、权限、值班交接、审计与重启恢复，在 Unix 上还会启动临时 Linux Agent。[监测工作台](../crates/iota-http/tests/monitoring_workbench.py)检查历史和告警，[流程画布](../crates/iota-http/tests/studio_workbench.py)检查编排、调试及草稿保存。

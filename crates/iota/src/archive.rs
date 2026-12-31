@@ -11,7 +11,7 @@ use super::Result;
     about = "Export this site's operation and authentication history to a new private JSONL file"
 )]
 struct Export {
-    /// Site configuration with explicit site.id and site.database_path.
+    /// Site configuration with explicit site.id and one TimescaleDB URL source.
     #[arg(long)]
     config: PathBuf,
     /// A new path in a trusted directory.
@@ -33,7 +33,8 @@ pub(super) fn export(args: &[OsString]) -> Result<()> {
         Err(_) => return Err("usage: iota archive-audit --config FILE --output NEW_FILE".into()),
     };
     let config = iota_site_runtime::load_recovery_config(&options.config)?;
-    let summary = archive::export(&config.site.database_path, &config.site.id, &options.output)?;
+    let database = config.site.timescaledb_config()?;
+    let summary = archive::export(&database, &config.site.id, &options.output)?;
     println!("{}", serde_json::to_string(&summary)?);
     Ok(())
 }

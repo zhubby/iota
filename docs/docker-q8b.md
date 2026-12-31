@@ -1,19 +1,19 @@
 # 本机 Docker 站点与 Radxa Dragon Q8B 只读验收
 
-> 本文保留首次临时接入和补发测试。当前运行方式见[云端直连](q8b-cloud.md)。原 Mac 部署和演练分别见 [P34](q8b-resident.md)、[P35](q8b-recovery.md)。已部署常驻服务时不要重复启动临时 Agent、还原旧检查点或单独使用基础 Compose 文件重建站点。
+> 下文的启动步骤使用现版 TimescaleDB 配置。首次临时接入和补发测试是存储切换前的历史记录。当前运行方式见[云端直连](q8b-cloud.md)。原 Mac 部署和演练分别见 [P34](q8b-resident.md)、[P35](q8b-recovery.md)。已部署常驻服务时不要重复启动临时 Agent、还原旧检查点或单独使用基础 Compose 文件重建站点。
 
 2026-12-29 使用 IoTA 0.1.0、Apple Silicon 上的 OrbStack 和一台运行 Linux 7.0.11-10-qcom 的 ARM64 Q8B。先启动本机站点并核对登录，再通过 Tailscale 中的 SSH 连接核对主机名、设备树型号、CPU 架构及测试目录。站点 ID 为 `lab`，Agent 为 `q8b`，设备为 `q8b-disk`。仅采集根文件系统普通用户可用字节数。
 
 ## 启动独立站点
 
-从工作区根目录执行。以下示例适用于 ARM64 Docker 主机，需要 Rust 的 `aarch64-unknown-linux-musl` 目标、对应的 musl 交叉工具链、OpenSSL 和 Docker Compose。使用普通用户。配置和令牌保存在仓库外，[构建目录](../examples/docker/compose.yaml)中只放静态可执行文件。
+在独立的新目录准备站点，从工作区根目录执行。已有站点先备份并核对配置和凭据，避免覆盖原部署。以下示例适用于 ARM64 Docker 主机，需要 Rust 的 `aarch64-unknown-linux-musl` 目标、对应的 musl 交叉工具链、OpenSSL 和 Docker Compose。使用普通用户。配置和令牌保存在仓库外，[构建目录](../examples/docker/compose.yaml)中只放静态可执行文件。
 
 ```sh
 set -eu
 umask 077
 export IOTA_HOME="$HOME/.local/share/iota/q8b"
 export IOTA_UID="$(id -u)" IOTA_GID="$(id -g)"
-mkdir -p "$IOTA_HOME"/config "$IOTA_HOME"/data "$IOTA_HOME"/timescaledb "$IOTA_HOME"/ipc target/iota-docker
+mkdir -p "$IOTA_HOME"/config "$IOTA_HOME"/timescaledb "$IOTA_HOME"/ipc target/iota-docker
 if [ ! -e "$IOTA_HOME/config/site.toml" ]; then
   install -m 0600 examples/docker/site.toml "$IOTA_HOME/config/site.toml"
 fi
@@ -48,7 +48,16 @@ curl --noproxy '*' -fsS http://127.0.0.1:18080/healthz
 curl --noproxy '*' -fsS http://127.0.0.1:18080/readyz
 ```
 
-[镜像](../examples/docker/Dockerfile)默认从 Alpine 3.23 复制 BusyBox、musl 和 CA 根证书到空镜像。本次 Docker Hub 拉取超时，构建时用 `IOTA_BASE` 选择已缓存的 ARM64 Alpine 系 Caddy 镜像作为这三项文件的来源。站点使用内部网络中的 TimescaleDB 空库，数据库卷位于 `$IOTA_HOME/timescaledb`。本次开发切换不会导入旧 SQLite 数据。若需回退，保留旧 SQLite 备份并恢复旧配置，不要把两套数据混称为同一历史库。
+[镜像](../examples/docker/Dockerfile)默认从 Alpine 3.23 复制 BusyBox、musl 和 CA 根证书到空镜像。Compose 将数据库卷保存在 `$IOTA_HOME/timescaledb`，仅在内部网络提供数据库服务。站点从只读挂载的 `/run/secrets/timescaledb_url` 读取连接串。首次启动在空库初始化站点表。当前版本不导入旧 SQLite 文件，也不支持恢复旧配置后回退到 SQLite。
+
+按示例默认的数据库名和用户执行以下只读检查。应查到 TimescaleDB 扩展版本，以及当前 schema 的 `alert_arrivals`、`metric_journal`、`site_events`、`telemetry_samples` 四张 hypertable。还需确认 `/readyz` 返回 200 且 `database_ready=true`。
+
+```sh
+docker compose -p iota-q8b -f examples/docker/compose.yaml --env-file "$IOTA_HOME/compose.env" \
+  exec -T timescaledb psql -X -v ON_ERROR_STOP=1 -U iota -d iota \
+  -c "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'" \
+  -c "SELECT hypertable_name FROM timescaledb_information.hypertables WHERE hypertable_schema = current_schema() ORDER BY hypertable_name"
+```
 
 打开 [工作台](http://127.0.0.1:18080/)，填入站点 `lab` 和对应的个人令牌。`admin.token` 用于管理员，`duty.token` 用于具有审计和处置权限的值班人员。令牌仅在首次初始化时导入账号，轮换后使用最新签发值，重启不会重置账号。参见[管理员恢复](http-access.md#管理员恢复)。[站点配置](../examples/docker/site.toml)默认关闭 Linux Agent、MQTT、Broker 和已发布流程执行。可在「会话安全」核对[轮班与交接](http-access.md#自动排班与事件分派)，自动排班默认关闭。
 
@@ -77,7 +86,7 @@ rustc --edition 2024 --target aarch64-unknown-linux-musl \
   -C linker=aarch64-linux-musl-gcc -C opt-level=s -C strip=symbols \
   examples/docker/accept-ipc.rs -o target/accept-ipc
 install -m 0500 target/accept-ipc "$IOTA_HOME/config/accept-ipc"
-docker compose -p iota-q8b -f examples/docker/compose.yaml restart site
+docker compose -p iota-q8b -f examples/docker/compose.yaml --env-file "$IOTA_HOME/compose.env" restart site
 socat -t 2 UNIX-CONNECT:"$IOTA_HOME/ipc/q8b.sock" \
   EXEC:"docker exec -i iota-q8b-site-1 /etc/iota/accept-ipc"
 ```
@@ -92,6 +101,8 @@ done
 ```
 
 ## 实测与收尾
+
+以下为 2026-12-29 旧版 SQLite 站点的实板记录，未在 TimescaleDB 站点复测。当时 Docker Hub 拉取超时，构建时用 `IOTA_BASE` 指定已缓存的 ARM64 Alpine 系 Caddy 镜像。
 
 | 检查项 | 操作和回读 |
 |---|---|

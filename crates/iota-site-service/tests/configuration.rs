@@ -1,22 +1,28 @@
 //! Durable outbox and strict timing checks using a virtual clock.
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
 use iota_protocol::configuration::*;
 use iota_site_service::SiteService;
 
+fn open(db: &common::TestDb, target: &AgentTarget) -> SiteService {
+    let mut site = SiteService::open_timescaledb(db.url.clone(), target.site_id.clone()).unwrap();
+    site.bind_agent_configuration(Some(target.clone())).unwrap();
+    site
+}
+
 #[test]
 fn configuration_generation_retries_timeout_and_readback_after_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("site.db");
+    let Some(db) = common::TestDb::new() else {
+        return;
+    };
+    db.init();
     let t = AgentTarget {
         site_id: "lab".into(),
         device_id: "disk".into(),
         agent_id: "q8b".into(),
     };
-    let open = || {
-        let mut site = SiteService::open(&path, "lab").unwrap();
-        site.bind_agent_configuration(Some(t.clone())).unwrap();
-        site
-    };
-    let mut site = open();
+    let mut site = open(&db, &t);
     let settings = Sampling {
         interval_ms: 1000,
         low_bytes: 1,
@@ -51,7 +57,7 @@ fn configuration_generation_retries_timeout_and_readback_after_restart() {
     assert_eq!(claim(&mut site, 1001).as_ref(), Some(&job.request));
     assert!(claim(&mut site, 2000).is_none());
     drop(site);
-    let mut site = open();
+    let mut site = open(&db, &t);
     assert!(!site.agent_configuration(2001).unwrap().ready);
     assert!(claim(&mut site, 2001).is_none());
     r.seq = 2;

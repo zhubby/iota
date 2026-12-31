@@ -1,9 +1,11 @@
 //! End-to-end proof for the site MQTT worker over a local `rumqttd` broker.
 
+#[path = "../../iota-storage/tests/common/mod.rs"]
+mod common;
+
+use common::TestDb;
 use std::{
     net::TcpListener,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -58,15 +60,6 @@ fn free_port() -> std::net::SocketAddr {
     let address = listener.local_addr().expect("read port");
     drop(listener);
     address
-}
-
-fn temp_database() -> PathBuf {
-    static DATABASE_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nonce = DATABASE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "iota-runtime-mqtt-{}-{nonce}.sqlite",
-        std::process::id()
-    ))
 }
 
 fn connect_device(address: std::net::SocketAddr) -> RumqttcConnection {
@@ -257,24 +250,23 @@ type PublishedRuntime = (
     tokio::sync::oneshot::Sender<()>,
     thread::JoinHandle<Result<iota_site_runtime::RunReport, iota_site_runtime::RuntimeError>>,
     std::thread::JoinHandle<Result<(), String>>,
-    PathBuf,
 );
 
-fn start_published_runtime(run_published: bool) -> PublishedRuntime {
+fn start_published_runtime(db: &TestDb, run_published: bool) -> PublishedRuntime {
     let broker_address = free_port();
     let broker = spawn_broker(BrokerSettings {
         listen: broker_address,
         ..BrokerSettings::default()
     })
     .expect("broker");
-    let database = temp_database();
-    let shared_service = shared_service(SiteService::open(&database, "lab").expect("service"));
+    let shared_service =
+        shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("service"));
     {
         let mut service = shared_service.lock().expect("seed service");
         seed_published_flow(&mut service);
     }
     let mut config = SiteConfig::default();
-    config.site.database_path = database.clone();
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = "127.0.0.1:0".parse().unwrap();
     config.http.run_published = run_published;
     config.mqtt.enabled = true;
@@ -307,7 +299,6 @@ fn start_published_runtime(run_published: bool) -> PublishedRuntime {
         shutdown_tx,
         runtime,
         broker,
-        database,
     )
 }
 
@@ -372,16 +363,16 @@ fn publish_published_flow_inputs(
 
 #[test]
 fn runtime_ingests_device_frames_and_dispatches_outbox_over_real_mqtt() {
+    let Some(db) = TestDb::new() else { return };
     let broker_address = free_port();
     let broker = spawn_broker(BrokerSettings {
         listen: broker_address,
         ..BrokerSettings::default()
     })
     .expect("broker");
-    let database = temp_database();
 
     let mut config = SiteConfig::default();
-    config.site.database_path = database.clone();
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = "127.0.0.1:0".parse().unwrap();
     config.mqtt.enabled = true;
     config.mqtt.broker_url = format!("mqtt://{broker_address}");
@@ -394,7 +385,8 @@ fn runtime_ingests_device_frames_and_dispatches_outbox_over_real_mqtt() {
 
     let process = SiteProcess::new(config).expect("process");
     let health = process.health();
-    let shared_service = shared_service(SiteService::open(&database, "lab").expect("service"));
+    let shared_service =
+        shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("service"));
     let runtime_service = shared_service.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let runtime = thread::spawn(move || {
@@ -521,21 +513,20 @@ fn runtime_ingests_device_frames_and_dispatches_outbox_over_real_mqtt() {
         .expect("runtime result");
     device.disconnect().expect("device disconnect");
     drop(broker);
-    let _ = std::fs::remove_file(database);
 }
 
 #[test]
 fn runtime_triggers_registered_flow_and_tracks_completed_run_over_mqtt() {
+    let Some(db) = TestDb::new() else { return };
     let broker_address = free_port();
     let broker = spawn_broker(BrokerSettings {
         listen: broker_address,
         ..BrokerSettings::default()
     })
     .expect("broker");
-    let database = temp_database();
 
     let mut config = SiteConfig::default();
-    config.site.database_path = database.clone();
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = "127.0.0.1:0".parse().unwrap();
     config.mqtt.enabled = true;
     config.mqtt.broker_url = format!("mqtt://{broker_address}");
@@ -552,7 +543,8 @@ fn runtime_triggers_registered_flow_and_tracks_completed_run_over_mqtt() {
         .register_flow(FlowRegistration::new(flow, flow_catalog(), "run-1"))
         .expect("register flow");
     let health = process.health();
-    let shared_service = shared_service(SiteService::open(&database, "lab").expect("service"));
+    let shared_service =
+        shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("service"));
     let runtime_service = shared_service.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let runtime = thread::spawn(move || {
@@ -677,21 +669,20 @@ fn runtime_triggers_registered_flow_and_tracks_completed_run_over_mqtt() {
     sensor.disconnect().expect("sensor disconnect");
     fan.disconnect().expect("fan disconnect");
     drop(broker);
-    let _ = std::fs::remove_file(database);
 }
 
 #[test]
 fn runtime_ticks_silent_device_flow_into_timeout_alert() {
+    let Some(db) = TestDb::new() else { return };
     let broker_address = free_port();
     let broker = spawn_broker(BrokerSettings {
         listen: broker_address,
         ..BrokerSettings::default()
     })
     .expect("broker");
-    let database = temp_database();
 
     let mut config = SiteConfig::default();
-    config.site.database_path = database.clone();
+    config.site.database_url = Some(db.url.clone());
     config.http.bind = "127.0.0.1:0".parse().unwrap();
     config.mqtt.enabled = true;
     config.mqtt.broker_url = format!("mqtt://{broker_address}");
@@ -709,7 +700,8 @@ fn runtime_ticks_silent_device_flow_into_timeout_alert() {
         .register_flow(FlowRegistration::new(flow, flow_catalog(), "run-timeout"))
         .expect("register flow");
     let health = process.health();
-    let shared_service = shared_service(SiteService::open(&database, "lab").expect("service"));
+    let shared_service =
+        shared_service(SiteService::open_timescaledb(&db.url, "lab").expect("service"));
     let runtime_service = shared_service.clone();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let runtime = thread::spawn(move || {
@@ -799,14 +791,14 @@ fn runtime_ticks_silent_device_flow_into_timeout_alert() {
     sensor.disconnect().expect("sensor disconnect");
     fan.disconnect().expect("fan disconnect");
     drop(broker);
-    let _ = std::fs::remove_file(database);
 }
 
 #[test]
 fn persisted_reviewed_flow_runs_only_when_run_published_is_enabled() {
     for run_published in [false, true] {
-        let (broker_address, _health, shared_service, shutdown_tx, runtime, broker, database) =
-            start_published_runtime(run_published);
+        let Some(db) = TestDb::new() else { return };
+        let (broker_address, _health, shared_service, shutdown_tx, runtime, broker) =
+            start_published_runtime(&db, run_published);
         let (mut fan, mut sensor) = publish_published_flow_inputs(broker_address);
 
         if run_published {
@@ -839,6 +831,5 @@ fn persisted_reviewed_flow_runs_only_when_run_published_is_enabled() {
         sensor.disconnect().expect("sensor disconnect");
         fan.disconnect().expect("fan disconnect");
         drop(broker);
-        let _ = std::fs::remove_file(database);
     }
 }

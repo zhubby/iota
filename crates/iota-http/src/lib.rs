@@ -456,7 +456,7 @@ pub fn router_with_health(
 /// Builds the HTTP router over a caller-owned shared site service.
 ///
 /// The shared handle allows a site runtime to run MQTT ingestion and command
-/// dispatch beside the read-only HTTP routes while retaining one SQLite
+/// dispatch beside the read-only HTTP routes while retaining one durable-store
 /// connection and one in-memory projection.
 pub fn router_with_shared_service(
     service: SharedSiteService,
@@ -524,10 +524,15 @@ pub fn router_with_users(
     run_published: bool,
 ) -> Result<Router, HttpConfigError> {
     let users = users.bind(&service)?;
+    let readiness = Readiness {
+        service: Arc::clone(&service),
+        health: health.clone(),
+        probe: Arc::default(),
+    };
     let access = auth::Access {
         users,
         service,
-        health: health.clone(),
+        health,
         catalog: Arc::new(catalog),
         run_published,
     };
@@ -657,7 +662,7 @@ pub fn router_with_users(
         .route("/rack.svg", get(console_rack))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .with_state(health)
+        .with_state(readiness)
         .merge(private)
         .merge(device_routes))
 }
@@ -704,8 +709,44 @@ async fn console_rack() -> impl IntoResponse {
     console_asset("image/svg+xml", include_str!("console-dist/rack.svg"))
 }
 
-async fn readyz(State(health): State<HealthState>) -> impl IntoResponse {
-    let snapshot = health.snapshot();
+#[derive(Clone)]
+struct Readiness {
+    service: SharedSiteService,
+    health: HealthState,
+    probe: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Readiness {
+    async fn database_available(&self) -> bool {
+        if !self.health.inner.database_ready.load(Ordering::Acquire) {
+            return false;
+        }
+        let service = Arc::clone(&self.service);
+        let check = async {
+            // A blocking query can outlive the HTTP deadline. Keep the permit
+            // until it returns so repeated probes cannot exhaust the worker pool.
+            let permit = Arc::clone(&self.probe).lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                service
+                    .lock()
+                    .is_ok_and(|site| site.check_database_ready().is_ok())
+            })
+            .await
+        };
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), check).await,
+            Ok(Ok(true))
+        )
+    }
+}
+
+async fn readyz(State(readiness): State<Readiness>) -> impl IntoResponse {
+    let connected = readiness.database_available().await;
+    // Re-read lifecycle flags after the query. Never clear an independent
+    // worker failure or overlook shutdown while a probe was in flight.
+    let mut snapshot = readiness.health.snapshot();
+    snapshot.database_ready &= connected;
     let status = if snapshot.is_ready() {
         StatusCode::OK
     } else {

@@ -1,5 +1,5 @@
 //! One explicitly enabled Linux sampler per site. Live readiness is never
-//! reconstructed from a historical SQLite row after a restart.
+//! reconstructed from a historical PostgreSQL row after a restart.
 
 use super::{ServiceError, SiteService, StorageError};
 pub use iota_protocol::configuration::{AgentTarget, ConfigChange};
@@ -7,6 +7,7 @@ use iota_protocol::{
     Message,
     configuration::{ConfigReport, ConfigRequest},
 };
+use iota_storage::SiteStore;
 use iota_storage::configuration::{AgentConfiguration, ConfigJob};
 
 #[derive(Default)]

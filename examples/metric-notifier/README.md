@@ -1,10 +1,10 @@
 # IoTA 设备告警通知适配器
 
-这个可选的 Python 3.12 标准库程序只监听本机 IPv4 回环地址。每个实例将站点的 `iota.metric.v1` 事件转发到一个企业微信群机器人、飞书群机器人或 SMTP_SSL 收件人。默认不启用。未设置站点变量 `IOTA_METRIC_WEBHOOK` 时，站点只记录本地事件。
+这个可选的 Python 3.12 程序只监听本机 IPv4 回环地址，使用 `psycopg` 连接 TimescaleDB。每个实例将站点的 `iota.metric.v1` 事件转发到一个企业微信群机器人、飞书群机器人或 SMTP_SSL 收件人。默认不启用。未设置站点变量 `IOTA_METRIC_WEBHOOK` 时，站点只记录本地事件。
 
 ## 先离线验证
 
-在仓库根目录运行以下命令。测试使用临时 SQLite 和本机回环 HTTP，机器人客户端及邮件客户端均被替换为测试对象，无需账号或网络服务。
+在仓库根目录运行以下命令。测试使用 `IOTA_TIMESCALE_TEST_URL` 指向可销毁的 TimescaleDB schema 和本机回环 HTTP，机器人客户端及邮件客户端均被替换为测试对象，无需账号或外部通知服务。
 
 ```sh
 python3 -B -m unittest discover -s examples/metric-notifier -v
@@ -18,8 +18,8 @@ python3 -B -m unittest discover -s examples/metric-notifier -v
 |---|---|---|
 | 两端 | `IOTA_METRIC_TOKEN` | 必填的固定 Bearer 令牌，16 至 512 个可见 ASCII 字符，不含空格 |
 | 站点 | `IOTA_METRIC_WEBHOOK` | 填写 `http://127.0.0.1:8787/metrics`，不加查询参数 |
+| 适配器 | `IOTA_NOTIFY_DATABASE_URL` | 必填的 TimescaleDB/PostgreSQL URL，仅通过受限环境变量或凭据文件注入 |
 | 适配器 | `IOTA_NOTIFY_PORT` | 默认 8787，覆盖后相应修改站点地址 |
-| 适配器 | `IOTA_NOTIFY_STATE` | 默认 `~/.local/state/iota-metric-notifier`，持久化到私有目录，权限 0700 |
 | 适配器 | `IOTA_NOTIFY_CHANNEL` | 必填，单选 `wecom`、`feishu`、`smtp` |
 
 按渠道补齐下列环境变量。
@@ -34,7 +34,7 @@ python3 -B -m unittest discover -s examples/metric-notifier -v
 python3 -B examples/metric-notifier/notifier.py
 ```
 
-让适配器与站点共用网络命名空间。例如站点在 Docker 中时，可将适配器作为共享站点网络命名空间的独立容器，使用私有持久卷保存回执。普通容器的回环地址不能直接访问宿主机。站点在启动时读取通知变量。更换目标时使用独立端口和独立状态目录，先核对旧队列，避免原有待发消息改投其他群组。
+让适配器与站点共用网络命名空间。例如站点在 Docker 中时，可将适配器作为共享站点网络命名空间的独立容器，使用独立数据库 schema 保存回执。普通容器的回环地址不能直接访问宿主机。站点在启动时读取通知变量。更换目标时使用独立端口和独立数据库 schema，先核对旧队列，避免原有待发消息改投其他群组。
 
 ## 投递与排查
 
